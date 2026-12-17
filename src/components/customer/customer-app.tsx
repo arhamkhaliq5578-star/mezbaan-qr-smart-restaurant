@@ -1,0 +1,220 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { cartTotals, formatMoney } from "@/lib/domain/pricing";
+import type { GuestView, Menu, MenuItem, WaiterCallType } from "@/lib/domain/types";
+import { useLiveData } from "@/lib/realtime/use-live-data";
+import { api } from "@/components/ui/api";
+import { LiveDot } from "@/components/ui/live-dot";
+import { ThemeToggle } from "@/components/ui/theme-toggle";
+import { MenuBrowser } from "./menu-browser";
+import { OrderTracker } from "./order-tracker";
+import { CartSheet, DishSheet, WaiterSheet } from "./sheets";
+import { useCart } from "./use-cart";
+
+type Tab = "menu" | "orders";
+
+export function CustomerApp({ menu, tableNumber, token, initialView }: {
+  menu: Menu;
+  tableNumber: number;
+  token: string;
+  initialView: GuestView;
+}) {
+  const cart = useCart(tableNumber);
+  const { data: view, live, setData } = useLiveData<GuestView>(`/api/table/${tableNumber}/state`, {
+    restaurantId: menu.restaurant.id,
+    tableId: initialView.table.id,
+    tableToken: token,
+    initial: initialView,
+  });
+  const [tab, setTab] = useState<Tab>("menu");
+  const [dish, setDish] = useState<MenuItem | null>(null);
+  const [cartOpen, setCartOpen] = useState(false);
+  const [waiterOpen, setWaiterOpen] = useState(false);
+  const [placing, setPlacing] = useState(false);
+  const [orderError, setOrderError] = useState<string | null>(null);
+  const [calling, setCalling] = useState<WaiterCallType | null>(null);
+  const [callError, setCallError] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const flash = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(null), 2600);
+  }, []);
+
+  // Opening the menu "checks in" the table, so staff see it as Ordering.
+  useEffect(() => {
+    api<GuestView>(`/api/table/${tableNumber}/checkin`, { method: "POST", token }).then(setData).catch(() => {});
+  }, [tableNumber, token, setData]);
+
+  // Friendly nudges when staff act on this table.
+  const prev = useRef(initialView);
+  useEffect(() => {
+    if (!view) return;
+    const before = new Map(prev.current.orders.map((o) => [o.id, o.status]));
+    for (const o of view.orders) {
+      const was = before.get(o.id);
+      if (was === "awaiting_approval" && o.status === "sent_to_kitchen") flash(`Order #${o.orderNumber} confirmed and sent to the kitchen 👨‍🍳`);
+      if (was && was !== "ready" && o.status === "ready") flash(`Order #${o.orderNumber} is ready and on its way! 🛎️`);
+    }
+    const ackedBefore = new Set(prev.current.calls.filter((c) => c.status === "acknowledged").map((c) => c.id));
+    if (view.calls.some((c) => c.status === "acknowledged" && !ackedBefore.has(c.id))) flash("A waiter is on the way 🙋");
+    prev.current = view;
+  }, [view, flash]);
+
+  const g = view ?? initialView;
+  const totals = cartTotals(cart.lines, menu.items, menu.restaurant.taxRate, menu.restaurant.serviceRate);
+  const activeOrders = g.orders.filter((o) => !["served", "paid", "cancelled"].includes(o.status)).length;
+
+  const placeOrder = async (notes: string) => {
+    setPlacing(true);
+    setOrderError(null);
+    try {
+      const res = await api<{ view: GuestView }>(`/api/table/${tableNumber}/orders`, {
+        token,
+        body: { lines: cart.lines, notes: notes.trim() || undefined },
+      });
+      setData(res.view);
+      cart.clear();
+      setCartOpen(false);
+      setTab("orders");
+      flash("Order sent! A waiter will confirm it shortly.");
+    } catch (e) {
+      setOrderError((e as Error).message);
+    } finally {
+      setPlacing(false);
+    }
+  };
+
+  const callWaiter = async (type: WaiterCallType, note?: string) => {
+    setCalling(type);
+    setCallError(null);
+    try {
+      const res = await api<{ view: GuestView }>(`/api/table/${tableNumber}/calls`, {
+        token,
+        body: { type, note: note?.trim() || undefined },
+      });
+      setData(res.view);
+      flash("Request sent to the staff ✓");
+    } catch (e) {
+      setCallError((e as Error).message);
+    } finally {
+      setCalling(null);
+    }
+  };
+
+  return (
+    <div className="mx-auto min-h-dvh max-w-xl pb-40">
+      <header className="sticky top-0 z-30 flex h-[60px] items-center justify-between gap-3 border-b border-line bg-bg/95 px-4 backdrop-blur">
+        <div className="min-w-0">
+          <p className="text-lg font-black tracking-tight text-brand">Mezbaan<span className="font-urdu ml-1.5 text-sm font-normal text-muted" lang="ur">میزبان</span></p>
+        </div>
+        <div className="flex items-center gap-2">
+          <span className="rounded-full bg-surface-2 px-3 py-1 text-sm font-semibold">Table {g.table.number}</span>
+          <ThemeToggle />
+        </div>
+      </header>
+
+      <main className="px-4">
+        {tab === "menu" ? (
+          <>
+            <section className="pt-4">
+              <p className="text-sm text-muted">Khush aamdeed! Welcome to</p>
+              <h1 className="text-2xl font-black tracking-tight">Mezbaan, {g.table.zone}</h1>
+              <div className="mt-1"><LiveDot live={live} /></div>
+            </section>
+            <MenuBrowser menu={menu} countOf={cart.countOf} onOpen={setDish} onBump={cart.bump} />
+          </>
+        ) : (
+          <OrderTracker orders={g.orders} serverTime={g.serverTime} onBrowse={() => setTab("menu")} />
+        )}
+      </main>
+
+      {/* Call waiter */}
+      <button
+        onClick={() => setWaiterOpen(true)}
+        className={`fixed right-4 z-30 flex items-center gap-2 rounded-full border border-line bg-surface px-4 py-3 font-semibold shadow-lg transition active:scale-95 ${
+          cart.lines.length ? "bottom-[150px]" : "bottom-[84px]"
+        } ${g.calls.length ? "animate-pulse-ring" : ""}`}
+        aria-label="Call a waiter"
+      >
+        <span aria-hidden>🛎️</span>{" "}
+        {g.calls.length === 0 ? "Call waiter" : g.calls.every((c) => c.status === "acknowledged") ? "Waiter on the way" : "Waiter called"}
+      </button>
+
+      {/* Cart bar */}
+      {cart.lines.length > 0 && (
+        <div className="fixed inset-x-0 bottom-[68px] z-30 mx-auto max-w-xl px-4">
+          <button
+            onClick={() => {
+              setOrderError(null);
+              setCartOpen(true);
+            }}
+            className="animate-pop flex w-full items-center justify-between rounded-2xl bg-brand px-5 py-4 font-semibold text-brand-ink shadow-xl"
+          >
+            <span className="grid size-7 place-items-center rounded-full bg-black/20 text-sm tabular-nums">{totals.itemCount}</span>
+            <span>View cart</span>
+            <span className="tabular-nums">{formatMoney(totals.total)}</span>
+          </button>
+        </div>
+      )}
+
+      {/* Bottom nav */}
+      <nav className="fixed inset-x-0 bottom-0 z-30 mx-auto flex max-w-xl border-t border-line bg-surface/95 pb-[env(safe-area-inset-bottom)] backdrop-blur" aria-label="Sections">
+        {([
+          ["menu", "🍽️", "Menu"],
+          ["orders", "🧾", "My orders"],
+        ] as const).map(([id, icon, label]) => (
+          <button
+            key={id}
+            onClick={() => setTab(id)}
+            aria-current={tab === id ? "page" : undefined}
+            className={`relative flex h-[60px] flex-1 flex-col items-center justify-center text-xs font-medium ${tab === id ? "text-brand" : "text-muted"}`}
+          >
+            <span className="text-xl" aria-hidden>{icon}</span>
+            {label}
+            {id === "orders" && activeOrders > 0 && (
+              <span className="absolute right-[calc(50%-28px)] top-2 grid size-5 place-items-center rounded-full bg-brand text-[10px] font-bold text-brand-ink">{activeOrders}</span>
+            )}
+          </button>
+        ))}
+      </nav>
+
+      <DishSheet
+        item={dish}
+        menu={menu}
+        onClose={() => setDish(null)}
+        onAdd={(id, qty, notes) => {
+          cart.add(id, qty, notes);
+          flash(`Added to cart ✓`);
+        }}
+      />
+      <CartSheet
+        open={cartOpen}
+        onClose={() => setCartOpen(false)}
+        lines={cart.lines}
+        menu={menu}
+        onQuantity={cart.setQuantity}
+        onPlace={placeOrder}
+        placing={placing}
+        error={orderError}
+      />
+      <WaiterSheet
+        open={waiterOpen}
+        onClose={() => setWaiterOpen(false)}
+        calls={g.calls}
+        onCall={callWaiter}
+        sending={calling}
+        error={callError}
+      />
+
+      {toast && (
+        <div role="status" className="animate-pop fixed inset-x-0 top-[72px] z-[60] mx-auto w-fit max-w-[90vw] rounded-full bg-ink px-4 py-2.5 text-sm font-medium text-bg shadow-xl">
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}

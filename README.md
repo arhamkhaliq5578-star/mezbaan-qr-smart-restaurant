@@ -1,0 +1,100 @@
+# Mezbaan · Smart QR Restaurant System
+
+Guests scan the QR code on their table, browse the menu, order and call a waiter from their phone.
+Staff approve orders on a live floor map, the kitchen cooks from a live display, and every screen
+updates in under a second.
+
+**Phase 1 (this release): the ordering loop**
+
+| Screen | URL | What it does |
+| --- | --- | --- |
+| Launcher | `/` | Links to every screen and a printable QR code for each table |
+| Guest app | `/table/5?k=<token>` | Menu with photos/art, search, diet & allergy filters, spice levels, portions, deals, cart, order, live tracker, Call Waiter |
+| Floor map | `/floor` | Live table map (Available, Ordering, Waiting for food, Eating, Needs help, Bill requested), order approval, waiter calls with response timers, sound and push alerts |
+| Kitchen display | `/kitchen` | Tickets routed per station (Tandoor, Curry, Grill, Drinks), New, Cooking and Ready lanes, colour-coded timers, one-tap status, bottleneck warnings |
+
+## Run it in 1 minute (demo mode, no accounts needed)
+
+```bash
+npm install
+npm run dev
+```
+
+Open http://localhost:3000. Without Supabase keys the app runs on in-memory demo data
+(resets when the server restarts) and staff screens need no PIN.
+Open the floor map on a laptop and a table's QR code on your phone (same Wi-Fi, use your
+computer's IP instead of localhost) to watch orders move live.
+
+## Connect Supabase
+
+1. Create a project at [supabase.com](https://supabase.com).
+2. In **SQL Editor**, run the files in `supabase/migrations/` in order, then `supabase/seed.sql`
+   (or use the Supabase CLI: `supabase link` then `supabase db push`).
+3. Before going live, replace the predictable demo QR tokens:
+   `update dining_tables set qr_token = encode(gen_random_bytes(12), 'hex');`
+4. Copy `.env.example` to `.env.local` and fill in the URL, anon key, service role key,
+   `STAFF_PIN` and `STAFF_SESSION_SECRET`.
+5. In **Realtime settings**, allow public channels (the app only broadcasts "table X changed"
+   pings, never order data).
+6. `npm run build && npm start`, or deploy to Vercel with the same environment variables.
+
+## How it fits together
+
+```
+Phone (guest)  ─┐                      ┌─ Postgres functions (supabase/migrations/0002)
+Floor map      ─┼─ Next.js API routes ─┤  place_order, approve_order, advance_item,
+Kitchen        ─┘   (validation, auth) │  create_waiter_call, close_table_session …
+      ▲                                └─ triggers keep totals, order and table status in sync
+      └──── Supabase Realtime Broadcast: "table 7 changed" → each screen re-fetches its view
+```
+
+* **Security.** Browsers never touch tables directly. Row-level security is on for every table,
+  with no browser policies; the server uses the service role key. A guest can only see and order
+  for the table whose secret QR token they hold. Staff screens need the staff PIN (Phase 7 adds
+  real staff accounts and roles).
+* **Prices come from the database**, never from the phone. Totals, 16% GST, order numbers and
+  status roll-ups are computed in Postgres.
+* **Workflow rules live in the database**: an order can't reach the kitchen before staff approve
+  it, items only move forward (Pending → Cooking → Ready → Served), repeat waiter taps don't spam
+  staff, and only one sitting can be open per table.
+* **Demo mode** (`src/lib/data/memory-repo.ts`) follows the same rules in memory, and the tests
+  check both behave the same.
+
+## Project structure
+
+```
+supabase/
+  migrations/0001_core_schema.sql      all tables: menu, modifiers, combos, orders, waiter calls,
+                                       payments, split bills, reviews + recovery, vouchers, games, loyalty
+  migrations/0002_order_functions.sql  order workflow functions and status triggers
+  migrations/0003_supabase_security.sql  row-level security and function permissions
+  seed.sql                             demo restaurant (generated: npm run seed:sql)
+src/
+  app/                                 pages and API routes (/api/table/*, /api/staff/*, /api/events)
+  components/customer|floor|kitchen|staff|ui
+  lib/domain/                          pricing, status rules, ETA (shared by server, UI, tests)
+  lib/data/                            Repo interface, SupabaseRepo, MemoryRepo, demo seed
+  lib/realtime/                        broadcast publisher and the useLiveData hook
+  lib/server/                          env, HTTP helpers, staff PIN
+  proxy.ts                             protects /floor and /kitchen
+tests/                                 database tests (in-memory Postgres) and domain tests
+```
+
+## Scripts
+
+| Command | |
+| --- | --- |
+| `npm run dev` | Dev server |
+| `npm test` | All tests, including the SQL migrations on an in-memory Postgres |
+| `npm run typecheck` / `npm run lint` | Type and lint checks |
+| `npm run seed:sql` | Regenerate `supabase/seed.sql` from `src/lib/data/seed.ts` |
+
+## Roadmap
+
+1. ✅ Ordering loop (this release)
+2. Ask Mezbaan AI concierge (text and voice; English, Urdu, Roman Urdu) and smart ETA
+3. Checkout: split bill, tips, Cash, Card, Apple Pay, Google Pay, Raast; email receipts and reviews
+4. Instant recovery for 1–2 star reviews
+5. Wait-time hub: Wi-Fi, loyalty, live trivia
+6. Owner dashboard and AI inventory forecasting
+7. Launch hardening: staff accounts, load tests, pilot
