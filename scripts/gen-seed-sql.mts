@@ -1,8 +1,9 @@
 // Generates supabase/seed.sql from src/lib/data/seed.ts.  Run: npm run seed:sql
 import { writeFileSync } from "node:fs";
 import {
-  categories, comboComponents, menuItems, restaurant, stations, tables,
+  categories, comboComponents, DEMO_OWNER_PIN, demoSettings, menuItems, restaurant, restaurantAccount, stations, tables,
 } from "../src/lib/data/seed.ts";
+import { hashPin } from "../src/lib/server/pin.ts";
 
 const q = (v: unknown): string => {
   if (v === null || v === undefined) return "null";
@@ -21,6 +22,22 @@ const out: string[] = [
   `insert into menu_items (id, restaurant_id, category_id, station_id, name, name_ur, description, price, portion, serves, spice, allergens, dietary_tags, prep_minutes, is_combo, upsell_tags, sort_order) values\n  ${menuItems.map((m, i) => row([m.id, r.id, m.categoryId, m.stationId, m.name, m.nameUr, m.description, m.price, m.portion, m.serves, m.spice, m.allergens, m.dietaryTags, m.prepMinutes, m.isCombo, m.upsellTags, i])).join(",\n  ")};`,
   `insert into combo_components (combo_item_id, component_item_id, quantity) values\n  ${comboComponents.map((c) => row([menuItems.find((m) => m.name === c.combo)!.id, menuItems.find((m) => m.name === c.component)!.id, c.quantity])).join(",\n  ")};`,
   `insert into dining_tables (id, restaurant_id, number, seats, zone, pos_x, pos_y, shape, qr_token) values\n  ${tables.map((t) => row([t.id, r.id, t.number, t.seats, t.zone, t.posX, t.posY, t.shape, t.qrToken])).join(",\n  ")};`,
+  "-- Phase 2: platform account and owner settings (demo owner PIN: " + DEMO_OWNER_PIN + ")",
+  `update restaurants set status = ${q(restaurantAccount.status)}, plan = ${q(restaurantAccount.plan)}, owner_email = ${q(restaurantAccount.ownerEmail)}, owner_pin_hash = ${q(hashPin(DEMO_OWNER_PIN, "mezbaan-demo-salt"))}, allowed_modules = ${q(restaurantAccount.allowedModules)} where id = ${q(r.id)};`,
+  (() => {
+    const s = demoSettings;
+    const cols: [string, unknown][] = [
+      ["display_name", s.displayName], ["tagline", s.tagline], ["brand_color", s.brandColor], ["accent_color", s.accentColor],
+      ["google_review_url", s.googleReviewUrl], ["instagram_url", s.instagramUrl], ["youtube_url", s.youtubeUrl],
+      ["feature_wifi", s.features.wifi], ["feature_loyalty", s.features.loyalty], ["feature_games", s.features.games],
+      ["feature_call_waiter", s.features.callWaiter], ["feature_feedback", s.features.feedback],
+      ["feature_google_review", s.features.googleReview], ["feature_social", s.features.social],
+      ["feature_online_payments", s.features.onlinePayments], ["loyalty_mode", s.loyaltyMode],
+      ["stamps_required", s.stampsRequired], ["stamp_reward", s.stampReward], ["stamp_cooldown_hours", s.stampCooldownHours],
+      ["geofence_lat", s.geofenceLat], ["geofence_lng", s.geofenceLng], ["geofence_radius_m", s.geofenceRadiusM],
+    ];
+    return `update restaurant_settings set ${cols.map(([c, v]) => `${c} = ${q(v)}`).join(", ")} where restaurant_id = ${q(r.id)};`;
+  })(),
   "-- Demo QR tokens are predictable. Before going live run:",
   "--   update dining_tables set qr_token = encode(gen_random_bytes(12), 'hex');",
   "commit;",

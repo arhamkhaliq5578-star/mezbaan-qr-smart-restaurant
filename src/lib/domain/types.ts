@@ -89,6 +89,7 @@ export interface MenuItem {
 
 export interface DiningTable {
   id: string;
+  restaurantId: string;
   number: number;
   label: string | null;
   seats: number;

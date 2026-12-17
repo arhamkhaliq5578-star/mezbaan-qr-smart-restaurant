@@ -1,4 +1,8 @@
 import type {
+  Feature, Feedback, LoyaltyMember, Module, OwnerStats, Plan, PlatformRestaurant, RestaurantSettings, RestaurantStatus,
+} from "@/lib/domain/settings";
+import type {
+  Allergen, DietaryTag, SpiceLevel,
   CartLine, DiningTable, GuestView, ItemStatus, Menu, StaffView, WaiterCallStatus, WaiterCallType,
 } from "@/lib/domain/types";
 
@@ -18,12 +22,13 @@ export class DomainError extends Error {
 export interface Repo {
   readonly kind: "supabase" | "memory";
   restaurantId(): Promise<string>;
-  getMenu(): Promise<Menu>;
-  /** Resolves a QR code (table number + secret token). Null if they don't match. */
+  /** Defaults to this deployment's restaurant (MEZBAAN_RESTAURANT_SLUG). */
+  getMenu(restaurantId?: string): Promise<Menu>;
+  /** Resolves a QR/NFC link (table number + secret token, unique across restaurants). Null if they don't match. */
   findTable(number: number, token: string): Promise<DiningTable | null>;
   openSession(tableId: string): Promise<string>;
   getGuestView(tableId: string): Promise<GuestView>;
-  getStaffView(): Promise<StaffView>;
+  getStaffView(restaurantId?: string): Promise<StaffView>;
   placeOrder(tableId: string, lines: CartLine[], notes?: string): Promise<{ orderId: string }>;
   approveOrder(orderId: string, etaMinutes: number): Promise<void>;
   cancelOrder(orderId: string): Promise<void>;
@@ -33,4 +38,83 @@ export interface Repo {
   closeTable(tableId: string): Promise<void>;
   /** Which table an order item or call belongs to (for real-time pings). */
   tableOf(ref: { orderId?: string; itemId?: string; callId?: string }): Promise<string | null>;
+
+  // ── Phase 2: platform (super admin) ─────────────────────────────────────
+  listRestaurants(): Promise<PlatformRestaurant[]>;
+  getAccount(restaurantId: string): Promise<RestaurantAccount | null>;
+  findAccountBySlug(slug: string): Promise<RestaurantAccount | null>;
+  createRestaurant(input: NewRestaurant): Promise<{ id: string }>;
+  updateRestaurant(id: string, patch: RestaurantPatch): Promise<void>;
+  restaurantOfTable(tableId: string): Promise<string | null>;
+
+  // ── Phase 2: owner settings & menu editing ──────────────────────────────
+  getSettings(restaurantId: string): Promise<RestaurantSettings>;
+  updateSettings(restaurantId: string, patch: SettingsPatch): Promise<RestaurantSettings>;
+  saveCategory(restaurantId: string, input: CategoryInput): Promise<{ id: string }>;
+  deleteCategory(restaurantId: string, id: string): Promise<void>;
+  saveMenuItem(restaurantId: string, input: MenuItemInput): Promise<{ id: string }>;
+  deleteMenuItem(restaurantId: string, id: string): Promise<void>;
+
+  // ── Phase 2: loyalty, feedback, scan tracking ───────────────────────────
+  loyaltySignup(restaurantId: string, phone: string, name: string): Promise<LoyaltyMember>;
+  findMember(restaurantId: string, by: { phone?: string; code?: string; id?: string }): Promise<LoyaltyMember | null>;
+  /** Throws DomainError 409 inside the cooldown window. */
+  loyaltyVisit(memberId: string, source: LoyaltySource, tableId?: string | null, spend?: number): Promise<LoyaltyMember>;
+  loyaltyRedeem(memberId: string): Promise<LoyaltyMember>;
+  listMembers(restaurantId: string, limit?: number): Promise<LoyaltyMember[]>;
+  ownerStats(restaurantId: string): Promise<OwnerStats>;
+  addFeedback(restaurantId: string, input: FeedbackInput): Promise<void>;
+  listFeedback(restaurantId: string, limit?: number): Promise<Feedback[]>;
+  recordScan(restaurantId: string, tableId: string, source: ScanSource): Promise<void>;
+}
+
+export type SettingsPatch = Partial<Omit<RestaurantSettings, "features">> & { features?: Partial<Record<Feature, boolean>> };
+export type LoyaltySource = "staff_scan" | "phone" | "self" | "admin";
+export type ScanSource = "nfc" | "qr" | "link";
+
+export interface RestaurantAccount {
+  id: string;
+  name: string;
+  slug: string;
+  status: RestaurantStatus;
+  plan: Plan;
+  ownerEmail: string | null;
+  ownerPinHash: string | null;
+  allowedModules: Module[];
+}
+
+export interface NewRestaurant {
+  name: string;
+  slug: string;
+  ownerEmail?: string | null;
+  plan: Plan;
+  allowedModules: Module[];
+  ownerPin?: string;
+  tableCount: number;
+}
+export type RestaurantPatch = Partial<Omit<NewRestaurant, "tableCount" | "slug">> & { status?: RestaurantStatus };
+
+export interface CategoryInput { id?: string; name: string; nameUr?: string | null; sortOrder?: number }
+export interface MenuItemInput {
+  id?: string;
+  categoryId: string;
+  stationId: string;
+  name: string;
+  nameUr?: string | null;
+  description: string;
+  imageUrl?: string | null;
+  price: number;
+  portion?: string | null;
+  serves: number;
+  spice: SpiceLevel;
+  allergens: Allergen[];
+  dietaryTags: DietaryTag[];
+  prepMinutes: number;
+  isAvailable: boolean;
+}
+export interface FeedbackInput {
+  tableId: string | null;
+  rating: number | null;
+  category: Feedback["category"];
+  message: string;
 }

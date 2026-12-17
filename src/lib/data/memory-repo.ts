@@ -5,7 +5,16 @@ import type {
   CartLine, DiningTable, GuestView, ItemStatus, Menu, Order, OrderItem, StaffView, TableSession,
   WaiterCall, WaiterCallStatus, WaiterCallType,
 } from "@/lib/domain/types";
-import { DomainError, type Repo } from "./repo";
+import { randomBytes } from "node:crypto";
+import { cooldownRemainingMs, visitDelta } from "@/lib/domain/loyalty";
+import {
+  DEFAULT_SETTINGS, type Feedback, type LoyaltyMember, type OwnerStats, type PlatformRestaurant, type RestaurantSettings,
+} from "@/lib/domain/settings";
+import { hashPin } from "@/lib/server/pin";
+import {
+  DomainError, type CategoryInput, type FeedbackInput, type LoyaltySource, type MenuItemInput, type NewRestaurant,
+  type Repo, type RestaurantAccount, type RestaurantPatch, type ScanSource, type SettingsPatch,
+} from "./repo";
 import * as seed from "./seed";
 
 /**
@@ -14,6 +23,7 @@ import * as seed from "./seed";
  */
 export class MemoryRepo implements Repo {
   readonly kind = "memory" as const;
+  /** Default restaurant's menu; other restaurants (Phase 2) live in `menus`. */
   private menu: Menu = {
     restaurant: { ...seed.restaurant },
     stations: seed.stations.map((s) => ({ ...s })),
@@ -24,6 +34,17 @@ export class MemoryRepo implements Repo {
   private sessions: TableSession[] = [];
   private orders: Order[] = [];
   private calls: WaiterCall[] = [];
+  // Phase 2 state
+  private menus = new Map<string, Menu>([[seed.restaurant.id, this.menu]]);
+  private accounts: (RestaurantAccount & { createdAt: string })[] = [{
+    id: seed.restaurant.id, name: seed.restaurant.name, slug: seed.restaurant.slug, ...seed.restaurantAccount,
+    ownerPinHash: hashPin(seed.DEMO_OWNER_PIN), createdAt: new Date().toISOString(),
+  }];
+  private settings = new Map<string, RestaurantSettings>([[seed.restaurant.id, structuredClone(seed.demoSettings)]]);
+  private members: LoyaltyMember[] = [];
+  private loyaltyTx: { memberId: string; kind: "visit" | "redeem"; at: string }[] = [];
+  private feedback: (Feedback & { restaurantId: string })[] = [];
+  private scans: { restaurantId: string; source: ScanSource; at: string }[] = [];
 
   constructor(private now: () => Date = () => new Date()) {}
 
@@ -50,9 +71,15 @@ export class MemoryRepo implements Repo {
       openCalls: this.calls.filter((c) => c.tableId === tableId && c.status !== "resolved"),
     });
   }
+  private menuOf(restaurantId?: string) {
+    const m = this.menus.get(restaurantId ?? this.menu.restaurant.id);
+    if (!m) throw new DomainError("Unknown restaurant", 404);
+    return m;
+  }
   private recalc(o: Order) {
     const live = o.items.filter((i) => i.status !== "cancelled");
-    const t = computeTotals(live, this.menu.restaurant.taxRate, this.menu.restaurant.serviceRate);
+    const r = this.menuOf(this.table(o.tableId).restaurantId).restaurant;
+    const t = computeTotals(live, r.taxRate, r.serviceRate);
     Object.assign(o, { subtotal: t.subtotal, tax: t.tax, serviceCharge: t.serviceCharge, total: t.total });
   }
 
@@ -60,8 +87,8 @@ export class MemoryRepo implements Repo {
     return this.menu.restaurant.id;
   }
 
-  async getMenu(): Promise<Menu> {
-    return structuredClone(this.menu);
+  async getMenu(restaurantId?: string): Promise<Menu> {
+    return structuredClone(this.menuOf(restaurantId));
   }
 
   async findTable(number: number, token: string) {
@@ -92,14 +119,17 @@ export class MemoryRepo implements Repo {
     });
   }
 
-  async getStaffView(): Promise<StaffView> {
+  async getStaffView(restaurantId?: string): Promise<StaffView> {
+    const menu = this.menuOf(restaurantId);
+    const tables = this.tables.filter((t) => t.restaurantId === menu.restaurant.id);
+    const ids = new Set(tables.map((t) => t.id));
     const open = new Set(this.sessions.filter((s) => !s.closedAt).map((s) => s.id));
     return structuredClone({
-      restaurant: this.menu.restaurant,
-      stations: this.menu.stations,
-      tables: this.tables.map((t) => ({ ...t, sessionOpenedAt: this.openSessionOf(t.id)?.openedAt ?? null })),
-      orders: this.orders.filter((o) => open.has(o.sessionId)),
-      calls: this.calls.filter((c) => c.status !== "resolved"),
+      restaurant: menu.restaurant,
+      stations: menu.stations,
+      tables: tables.map((t) => ({ ...t, sessionOpenedAt: this.openSessionOf(t.id)?.openedAt ?? null })),
+      orders: this.orders.filter((o) => open.has(o.sessionId) && ids.has(o.tableId)),
+      calls: this.calls.filter((c) => c.status !== "resolved" && ids.has(c.tableId)),
       serverTime: this.iso(),
     });
   }
@@ -109,7 +139,7 @@ export class MemoryRepo implements Repo {
     if (lines.length === 0) throw new DomainError("Order must contain at least one item");
     if (lines.length > 40) throw new DomainError("Too many lines in one order");
     const items = lines.map((l) => {
-      const m = this.menu.items.find((x) => x.id === l.menuItemId);
+      const m = this.menuOf(t.restaurantId).items.find((x) => x.id === l.menuItemId);
       if (!m) throw new DomainError(`Menu item ${l.menuItemId} not found`, 404);
       if (!m.isAvailable) throw new DomainError(`${m.name} is sold out`, 409);
       if (!Number.isInteger(l.quantity) || l.quantity < 1 || l.quantity > 50) throw new DomainError("Invalid quantity");
@@ -122,7 +152,7 @@ export class MemoryRepo implements Repo {
       tableId,
       tableNumber: t.number,
       sessionId,
-      orderNumber: this.orders.length + 1,
+      orderNumber: this.orders.filter((o) => this.table(o.tableId).restaurantId === t.restaurantId).length + 1,
       status: "awaiting_approval",
       notes: notes?.trim() || null,
       subtotal: 0, tax: 0, serviceCharge: 0, total: 0,
@@ -236,5 +266,251 @@ export class MemoryRepo implements Repo {
     if (ref.itemId) return this.orders.find((o) => o.items.some((i) => i.id === ref.itemId))?.tableId ?? null;
     if (ref.callId) return this.calls.find((c) => c.id === ref.callId)?.tableId ?? null;
     return null;
+  }
+
+  // ════════════════════════════ Phase 2 ════════════════════════════
+
+  private account(id: string) {
+    const a = this.accounts.find((x) => x.id === id);
+    if (!a) throw new DomainError("Unknown restaurant", 404);
+    return a;
+  }
+
+  async listRestaurants(): Promise<PlatformRestaurant[]> {
+    const today = new Date(this.now());
+    today.setHours(0, 0, 0, 0);
+    return this.accounts.map((a) => {
+      const tables = this.tables.filter((t) => t.restaurantId === a.id);
+      const ids = new Set(tables.map((t) => t.id));
+      return {
+        id: a.id, name: a.name, slug: a.slug, status: a.status, plan: a.plan, ownerEmail: a.ownerEmail,
+        hasOwnerPin: !!a.ownerPinHash, allowedModules: [...a.allowedModules], createdAt: a.createdAt,
+        stats: {
+          tables: tables.length,
+          activeTables: tables.filter((t) => this.openSessionOf(t.id)).length,
+          loyaltyMembers: this.members.filter((m) => m.restaurantId === a.id).length,
+          ordersToday: this.orders.filter((o) => ids.has(o.tableId) && new Date(o.createdAt) >= today).length,
+          scansNfc: this.scans.filter((x) => x.restaurantId === a.id && x.source === "nfc").length,
+          scansQr: this.scans.filter((x) => x.restaurantId === a.id && x.source === "qr").length,
+        },
+      };
+    });
+  }
+
+  async getAccount(id: string) {
+    const a = this.accounts.find((x) => x.id === id);
+    return a ? { ...a, allowedModules: [...a.allowedModules] } : null;
+  }
+
+  async findAccountBySlug(slug: string) {
+    const a = this.accounts.find((x) => x.slug === slug);
+    return a ? { ...a, allowedModules: [...a.allowedModules] } : null;
+  }
+
+  async createRestaurant(input: NewRestaurant) {
+    if (this.accounts.some((a) => a.slug === input.slug)) throw new DomainError("That slug is already taken", 409);
+    const id = randomUUID();
+    this.accounts.push({
+      id, name: input.name, slug: input.slug, status: "active", plan: input.plan, ownerEmail: input.ownerEmail ?? null,
+      ownerPinHash: input.ownerPin ? hashPin(input.ownerPin) : null, allowedModules: [...input.allowedModules],
+      createdAt: this.iso(),
+    });
+    // New restaurants start with the standard stations and an empty menu.
+    this.menus.set(id, {
+      restaurant: { ...seed.restaurant, id, name: input.name, slug: input.slug, wifiSsid: null, wifiPassword: null },
+      stations: seed.stations.map((st) => ({ ...st, id: randomUUID() })),
+      categories: [],
+      items: [],
+    });
+    this.settings.set(id, { ...structuredClone(DEFAULT_SETTINGS), displayName: input.name });
+    for (let n = 1; n <= input.tableCount; n++) {
+      this.tables.push({
+        id: randomUUID(), restaurantId: id, number: n, label: null, seats: 4, zone: "Main Hall",
+        posX: (n - 1) % 4, posY: Math.floor((n - 1) / 4), shape: "square",
+        qrToken: randomBytes(12).toString("hex"), status: "available",
+      });
+    }
+    return { id };
+  }
+
+  async updateRestaurant(id: string, patch: RestaurantPatch) {
+    const a = this.account(id);
+    if (patch.name) {
+      a.name = patch.name;
+      this.menuOf(id).restaurant.name = patch.name;
+    }
+    if (patch.status) a.status = patch.status;
+    if (patch.plan) a.plan = patch.plan;
+    if (patch.ownerEmail !== undefined) a.ownerEmail = patch.ownerEmail ?? null;
+    if (patch.allowedModules) a.allowedModules = [...patch.allowedModules];
+    if (patch.ownerPin) a.ownerPinHash = hashPin(patch.ownerPin);
+  }
+
+  async restaurantOfTable(tableId: string) {
+    return this.tables.find((t) => t.id === tableId)?.restaurantId ?? null;
+  }
+
+  async getSettings(restaurantId: string) {
+    const s = this.settings.get(restaurantId);
+    if (!s) throw new DomainError("Unknown restaurant", 404);
+    return structuredClone(s);
+  }
+
+  async updateSettings(restaurantId: string, patch: SettingsPatch) {
+    const s = await this.getSettings(restaurantId);
+    const next: RestaurantSettings = { ...s, ...patch, features: { ...s.features, ...patch.features } };
+    if (next.geofenceEnabled && (next.geofenceLat === null || next.geofenceLng === null)) {
+      throw new DomainError("Set the restaurant's location before turning the geofence on");
+    }
+    if (next.tierGoldVisits <= next.tierSilverVisits) throw new DomainError("Gold needs more visits than Silver");
+    this.settings.set(restaurantId, next);
+    const r = this.menuOf(restaurantId).restaurant;
+    r.wifiSsid = next.wifiSsid;
+    r.wifiPassword = next.wifiPassword;
+    return structuredClone(next);
+  }
+
+  async saveCategory(restaurantId: string, input: CategoryInput) {
+    const menu = this.menuOf(restaurantId);
+    if (menu.categories.some((c) => c.name.toLowerCase() === input.name.toLowerCase() && c.id !== input.id)) {
+      throw new DomainError("A category with that name already exists", 409);
+    }
+    if (input.id) {
+      const c = menu.categories.find((x) => x.id === input.id);
+      if (!c) throw new DomainError("Unknown category", 404);
+      Object.assign(c, { name: input.name, nameUr: input.nameUr ?? null, sortOrder: input.sortOrder ?? c.sortOrder });
+      return { id: c.id };
+    }
+    const id = randomUUID();
+    menu.categories.push({ id, name: input.name, nameUr: input.nameUr ?? null, sortOrder: input.sortOrder ?? menu.categories.length });
+    menu.categories.sort((a, b) => a.sortOrder - b.sortOrder);
+    return { id };
+  }
+
+  async deleteCategory(restaurantId: string, id: string) {
+    const menu = this.menuOf(restaurantId);
+    if (menu.items.some((m) => m.categoryId === id)) throw new DomainError("Move or delete this category's dishes first", 409);
+    menu.categories = menu.categories.filter((c) => c.id !== id);
+  }
+
+  async saveMenuItem(restaurantId: string, input: MenuItemInput) {
+    const menu = this.menuOf(restaurantId);
+    if (!menu.categories.some((c) => c.id === input.categoryId)) throw new DomainError("Pick a category", 400);
+    if (!menu.stations.some((st) => st.id === input.stationId)) throw new DomainError("Pick a kitchen station", 400);
+    if (menu.items.some((m) => m.name.toLowerCase() === input.name.toLowerCase() && m.id !== input.id)) {
+      throw new DomainError("A dish with that name already exists", 409);
+    }
+    const fields = {
+      categoryId: input.categoryId, stationId: input.stationId, name: input.name, nameUr: input.nameUr ?? null,
+      description: input.description, imageUrl: input.imageUrl ?? null, price: input.price, portion: input.portion ?? null,
+      serves: input.serves, spice: input.spice, allergens: input.allergens, dietaryTags: input.dietaryTags,
+      prepMinutes: input.prepMinutes, isAvailable: input.isAvailable,
+    };
+    if (input.id) {
+      const m = menu.items.find((x) => x.id === input.id);
+      if (!m) throw new DomainError("Unknown dish", 404);
+      Object.assign(m, fields);
+      return { id: m.id };
+    }
+    const id = randomUUID();
+    menu.items.push({ id, ...fields, isCombo: false, upsellTags: [] });
+    return { id };
+  }
+
+  async deleteMenuItem(restaurantId: string, id: string) {
+    const menu = this.menuOf(restaurantId);
+    if (this.orders.some((o) => o.items.some((i) => i.menuItemId === id))) {
+      throw new DomainError("This dish is on past orders. Mark it unavailable instead.", 409);
+    }
+    menu.items = menu.items.filter((m) => m.id !== id);
+  }
+
+  async loyaltySignup(restaurantId: string, phone: string, name: string) {
+    this.account(restaurantId);
+    const existing = this.members.find((m) => m.restaurantId === restaurantId && m.phone === phone);
+    if (existing) return { ...existing };
+    const m: LoyaltyMember = {
+      id: randomUUID(), restaurantId, phone, name, cardCode: `MZ${randomBytes(6).toString("hex").toUpperCase()}`,
+      stamps: 0, points: 0, visits: 0, rewardsRedeemed: 0, lastStampAt: null, createdAt: this.iso(),
+    };
+    this.members.push(m);
+    return { ...m };
+  }
+
+  async findMember(restaurantId: string, by: { phone?: string; code?: string; id?: string }) {
+    const m = this.members.find((x) => x.restaurantId === restaurantId &&
+      ((by.id && x.id === by.id) || (by.phone && x.phone === by.phone) || (by.code && x.cardCode === by.code.toUpperCase())));
+    return m ? { ...m } : null;
+  }
+
+  async loyaltyVisit(memberId: string, _source: LoyaltySource, _tableId?: string | null, spend = 0) {
+    const m = this.members.find((x) => x.id === memberId);
+    if (!m) throw new DomainError("Loyalty member not found", 404);
+    const s = await this.getSettings(m.restaurantId);
+    const wait = cooldownRemainingMs(m.lastStampAt, s.stampCooldownHours, this.now().getTime());
+    if (wait > 0) {
+      const next = new Date(this.now().getTime() + wait).toISOString().slice(0, 16).replace("T", " ");
+      throw new DomainError(`Already stamped for this visit. Next stamp after ${next}`, 409);
+    }
+    const d = visitDelta(s, spend);
+    m.stamps += d.stamps;
+    m.points += d.points;
+    m.visits += 1;
+    m.lastStampAt = this.iso();
+    this.loyaltyTx.push({ memberId, kind: "visit", at: m.lastStampAt });
+    return { ...m };
+  }
+
+  async loyaltyRedeem(memberId: string) {
+    const m = this.members.find((x) => x.id === memberId);
+    if (!m) throw new DomainError("Loyalty member not found", 404);
+    const s = await this.getSettings(m.restaurantId);
+    if (s.loyaltyMode === "tiers") throw new DomainError("Tier perks apply automatically; nothing to redeem", 409);
+    if (s.loyaltyMode === "points") {
+      if (m.points < s.pointsRewardAt) throw new DomainError("Not enough points yet", 409);
+      m.points -= s.pointsRewardAt;
+    } else {
+      if (m.stamps < s.stampsRequired) throw new DomainError("Card is not full yet", 409);
+      m.stamps -= s.stampsRequired;
+    }
+    m.rewardsRedeemed += 1;
+    this.loyaltyTx.push({ memberId, kind: "redeem", at: this.iso() });
+    return { ...m };
+  }
+
+  async listMembers(restaurantId: string, limit = 100) {
+    return this.members.filter((m) => m.restaurantId === restaurantId)
+      .sort((a, b) => (b.lastStampAt ?? b.createdAt).localeCompare(a.lastStampAt ?? a.createdAt))
+      .slice(0, limit).map((m) => ({ ...m }));
+  }
+
+  async ownerStats(restaurantId: string): Promise<OwnerStats> {
+    const ids = new Set(this.members.filter((m) => m.restaurantId === restaurantId).map((m) => m.id));
+    const since = this.now().getTime() - 30 * 86_400_000;
+    const tx = this.loyaltyTx.filter((t) => ids.has(t.memberId));
+    return {
+      loyaltyMembers: ids.size,
+      visitsLast30d: tx.filter((t) => t.kind === "visit" && new Date(t.at).getTime() >= since).length,
+      rewardsRedeemed: tx.filter((t) => t.kind === "redeem").length,
+      scansNfc: this.scans.filter((x) => x.restaurantId === restaurantId && x.source === "nfc").length,
+      scansQr: this.scans.filter((x) => x.restaurantId === restaurantId && x.source === "qr").length,
+      feedbackCount: this.feedback.filter((f) => f.restaurantId === restaurantId).length,
+    };
+  }
+
+  async addFeedback(restaurantId: string, input: FeedbackInput) {
+    this.feedback.push({
+      id: randomUUID(), restaurantId, tableNumber: input.tableId ? this.table(input.tableId).number : null,
+      rating: input.rating, category: input.category, message: input.message, createdAt: this.iso(),
+    });
+  }
+
+  async listFeedback(restaurantId: string, limit = 50) {
+    return this.feedback.filter((f) => f.restaurantId === restaurantId).slice(-limit).reverse()
+      .map((f) => { const out: Partial<typeof f> = { ...f }; delete out.restaurantId; return out as Omit<typeof f, "restaurantId">; });
+  }
+
+  async recordScan(restaurantId: string, _tableId: string, source: ScanSource) {
+    this.scans.push({ restaurantId, source, at: this.iso() });
   }
 }

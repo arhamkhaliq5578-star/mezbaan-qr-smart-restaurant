@@ -37,7 +37,7 @@ function subscribe(restaurantId: string, onPing: (p: LivePing) => void, onStatus
  */
 export function useLiveData<T>(
   url: string | null,
-  opts: { restaurantId?: string; tableId?: string; tableToken?: string; initial?: T } = {},
+  opts: { restaurantId?: string; tableId?: string; tableToken?: string; initial?: T; kinds?: LivePing["kind"][] } = {},
 ) {
   const [data, setData] = useState<T | undefined>(opts.initial);
   const [error, setError] = useState<string | null>(null);
@@ -80,19 +80,21 @@ export function useLiveData<T>(
   }, [url, refresh]);
 
   const { restaurantId, tableId } = opts;
+  const kindsKey = opts.kinds?.join(",") ?? "";
   useEffect(() => {
     if (!url || !restaurantId) return;
     return subscribe(
       restaurantId,
       (ping) => {
         if (tableId && ping.tableId && ping.tableId !== tableId) return;
+        if (kindsKey && !kindsKey.split(",").includes(ping.kind)) return;
         // Coalesce bursts (e.g. several items marked ready at once).
         if (timer.current) clearTimeout(timer.current);
         timer.current = setTimeout(() => void refresh(), 120);
       },
       setLive,
     );
-  }, [url, restaurantId, tableId, refresh]);
+  }, [url, restaurantId, tableId, kindsKey, refresh]);
 
   return { data, error, live, refresh, setData };
 }

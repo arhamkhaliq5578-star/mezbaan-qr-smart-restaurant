@@ -3,6 +3,10 @@ import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { DomainError, getRepo } from "@/lib/data";
 import { firstIssue } from "@/lib/validation";
+import { checkGeofence, OUTSIDE_MESSAGE, parseLocationHeader } from "@/lib/domain/geo";
+import { geofenceOf, type Feature, type RestaurantSettings } from "@/lib/domain/settings";
+import type { DiningTable } from "@/lib/domain/types";
+import { isSuperAdmin, OWNER_COOKIE, readSession, SUPER_COOKIE } from "./sessions";
 import { STAFF_COOKIE, staffAuthMode, verifyStaffCookie } from "./staff-auth";
 
 export const json = (data: unknown, status = 200) =>
@@ -54,11 +58,54 @@ export async function guestTable(req: NextRequest, numberParam: string) {
   return table;
 }
 
-export async function requireStaff(req: NextRequest) {
+/**
+ * Staff screens. Returns the restaurant they work on: the owner's restaurant when an owner is
+ * logged in (owners can run their own floor and kitchen), otherwise this deployment's default.
+ */
+export async function requireStaff(req: NextRequest): Promise<string> {
+  const ownerRid = await readSession(req.cookies.get(OWNER_COOKIE)?.value);
+  if (ownerRid) return ownerRid;
   if (staffAuthMode() === "misconfigured") {
     throw new HttpError("Staff access is not configured: set STAFF_PIN and STAFF_SESSION_SECRET", 503);
   }
   if (!(await verifyStaffCookie(req.cookies.get(STAFF_COOKIE)?.value))) {
     throw new HttpError("Staff login required", 401);
   }
+  return getRepo().restaurantId();
+}
+
+/** Staff may only act on their own restaurant's tables. */
+export async function assertOwnTable(restaurantId: string, tableId: string | null) {
+  if (!tableId || (await getRepo().restaurantOfTable(tableId)) !== restaurantId) throw new HttpError("Not found", 404);
+}
+
+export async function requireOwner(req: NextRequest): Promise<string> {
+  const rid = await readSession(req.cookies.get(OWNER_COOKIE)?.value);
+  if (!rid) throw new HttpError("Owner login required", 401);
+  const account = await getRepo().getAccount(rid);
+  if (!account) throw new HttpError("Owner login required", 401);
+  if (account.status === "suspended") throw new HttpError("This restaurant is suspended. Contact Mezbaan support.", 403);
+  return rid;
+}
+
+export async function requireSuperAdmin(req: NextRequest) {
+  if (!(await isSuperAdmin(req.cookies.get(SUPER_COOKIE)?.value))) throw new HttpError("Super admin login required", 401);
+}
+
+/** Everything a guest request needs to know about its restaurant. Refuses suspended restaurants. */
+export async function guestContext(table: DiningTable) {
+  const repo = getRepo();
+  const [account, settings] = await Promise.all([repo.getAccount(table.restaurantId), repo.getSettings(table.restaurantId)]);
+  if (!account || account.status === "suspended") throw new HttpError("This restaurant isn't taking orders right now.", 403);
+  return { account, settings };
+}
+
+export function requireFeature(features: Record<Feature, boolean>, feature: Feature, label: string) {
+  if (!features[feature]) throw new HttpError(`${label} is turned off at this restaurant.`, 403);
+}
+
+/** Re-checks the guest's GPS position on the server (the browser sends x-guest-location). */
+export function requireInside(req: NextRequest, settings: RestaurantSettings) {
+  const result = checkGeofence(geofenceOf(settings), parseLocationHeader(req.headers.get("x-guest-location")));
+  if (!result.allowed) throw new HttpError(OUTSIDE_MESSAGE, 403);
 }

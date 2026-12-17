@@ -25,6 +25,27 @@ Open http://localhost:3000. Without Supabase keys the app runs on in-memory demo
 Open the floor map on a laptop and a table's QR code on your phone (same Wi-Fi, use your
 computer's IP instead of localhost) to watch orders move live.
 
+## Platform, owner panel, loyalty and geofence (Phase 2)
+
+| Screen | URL | Demo login |
+| --- | --- | --- |
+| Platform owner (all restaurants, plans, modules, suspend) | `/super-admin` | open in demo; `SUPER_ADMIN_PASSWORD` when live |
+| Restaurant owner no-code panel | `/admin/settings` | slug `mezbaan`, PIN `1234` |
+| Guest table hub | `/table/7?k=demo-table-7&source=nfc` | none |
+
+- **Owner panel**: turn hub cards on or off (Wi-Fi, loyalty, mini-games, call waiter, anonymous
+  feedback, Google review, social links, online payments), branding (logo, colours), Wi-Fi details,
+  links, loyalty rules, geofence and full menu editing. Saving updates open guest phones live.
+- **Loyalty**: guests join with phone + name and get a personal QR card (`MZ…` code). Staff scan
+  it or type the phone from the floor map's ⭐ Loyalty button. One stamp per visit, with an
+  owner-set cooldown enforced in Postgres (`loyalty_add_visit`). Stamp, Points or Tiers mode.
+- **Geofence**: owner sets latitude, longitude and a 50–150 m radius. Orders, waiter calls and
+  stamps are checked on the phone and again on the server (Haversine). Outside, the menu is
+  read-only. "Demo bypass" lets you test away from the restaurant.
+- **Source tracking**: point NFC tags at `…&source=nfc` and printed QR codes at `…&source=qr`;
+  counts show in Insights and in the platform panel.
+- Modules a restaurant's plan doesn't allow (set in `/super-admin`) stay off in its owner panel.
+
 ## Connect Supabase
 
 1. Create a project at [supabase.com](https://supabase.com).
@@ -33,7 +54,9 @@ computer's IP instead of localhost) to watch orders move live.
 3. Before going live, replace the predictable demo QR tokens:
    `update dining_tables set qr_token = encode(gen_random_bytes(12), 'hex');`
 4. Copy `.env.example` to `.env.local` and fill in the URL, anon key, service role key,
-   `STAFF_PIN` and `STAFF_SESSION_SECRET`.
+   `STAFF_PIN`, `STAFF_SESSION_SECRET`, `SUPER_ADMIN_PASSWORD` and `SESSION_SECRET`.
+   Upgrading an existing Phase 1 database: just run `0004_platform_loyalty_geofence.sql`, then
+   `seed.sql` again (it only upserts demo rows). Change the demo owner PIN from `/super-admin`.
 5. In **Realtime settings**, allow public channels (the app only broadcasts "table X changed"
    pings, never order data).
 6. `npm run build && npm start`, or deploy to Vercel with the same environment variables.
@@ -91,7 +114,8 @@ tests/                                 database tests (in-memory Postgres) and d
 
 ## Roadmap
 
-1. ✅ Ordering loop (this release)
+1. ✅ Ordering loop
+   ✅ Platform admin, owner no-code panel, phone + QR loyalty, table hub, geofence
 2. Ask Mezbaan AI concierge (text and voice; English, Urdu, Roman Urdu) and smart ETA
 3. Checkout: split bill, tips, Cash, Card, Apple Pay, Google Pay, Raast; email receipts and reviews
 4. Instant recovery for 1–2 star reviews

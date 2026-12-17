@@ -4,7 +4,12 @@ import type {
   CartLine, DiningTable, GuestView, ItemStatus, Menu, MenuItem, Order, StaffView, WaiterCall,
   WaiterCallStatus, WaiterCallType,
 } from "@/lib/domain/types";
-import { DomainError, type Repo } from "./repo";
+import type { Feedback, LoyaltyMember, OwnerStats, PlatformRestaurant, RestaurantSettings } from "@/lib/domain/settings";
+import { hashPin } from "@/lib/server/pin";
+import {
+  DomainError, type CategoryInput, type FeedbackInput, type LoyaltySource, type MenuItemInput, type NewRestaurant,
+  type Repo, type RestaurantAccount, type RestaurantPatch, type ScanSource, type SettingsPatch,
+} from "./repo";
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- rows come from PostgREST */
 
@@ -16,12 +21,14 @@ function fail(error: PostgrestError | null): void {
   if (error.code === "P0002") throw new DomainError(error.message, 404);
   if (error.code === "23514") throw new DomainError(error.message, 409);
   if (error.code === "22P02") throw new DomainError("Invalid id", 400);
+  if (error.code === "23505") throw new DomainError("That already exists", 409);
+  if (error.code === "23503") throw new DomainError("It's still in use, so it can't be deleted", 409);
   throw new Error(`Supabase: ${error.message}`);
 }
 
 function mapTable(r: any): DiningTable {
   return {
-    id: r.id, number: r.number, label: r.label, seats: r.seats, zone: r.zone, posX: r.pos_x, posY: r.pos_y,
+    id: r.id, restaurantId: r.restaurant_id, number: r.number, label: r.label, seats: r.seats, zone: r.zone, posX: r.pos_x, posY: r.pos_y,
     shape: r.shape, qrToken: r.qr_token, status: r.status,
   };
 }
@@ -79,8 +86,8 @@ export class SupabaseRepo implements Repo {
     return this.rid;
   }
 
-  async getMenu(): Promise<Menu> {
-    const rid = await this.restaurantId();
+  async getMenu(restaurantId?: string): Promise<Menu> {
+    const rid = restaurantId ?? (await this.restaurantId());
     const [r, s, c, m, combos] = await Promise.all([
       this.db.from("restaurants").select("*").eq("id", rid).single(),
       this.db.from("kitchen_stations").select("*").eq("restaurant_id", rid).order("name"),
@@ -113,9 +120,9 @@ export class SupabaseRepo implements Repo {
   }
 
   async findTable(number: number, token: string) {
-    const rid = await this.restaurantId();
+    // qr_token is unique across all restaurants, so the token identifies the restaurant too.
     const { data, error } = await this.db.from("dining_tables").select("*")
-      .eq("restaurant_id", rid).eq("number", number).eq("qr_token", token).maybeSingle();
+      .eq("number", number).eq("qr_token", token).maybeSingle();
     fail(error);
     return data ? mapTable(data) : null;
   }
@@ -150,9 +157,9 @@ export class SupabaseRepo implements Repo {
     };
   }
 
-  async getStaffView(): Promise<StaffView> {
-    const rid = await this.restaurantId();
-    const menu = await this.getMenu();
+  async getStaffView(restaurantId?: string): Promise<StaffView> {
+    const rid = restaurantId ?? (await this.restaurantId());
+    const menu = await this.getMenu(rid);
     const [t, calls] = await Promise.all([
       this.db.from("dining_tables").select("*").eq("restaurant_id", rid).order("number"),
       this.db.from("waiter_calls").select(CALL_SELECT).eq("restaurant_id", rid).neq("status", "resolved").order("created_at"),
@@ -234,4 +241,267 @@ export class SupabaseRepo implements Repo {
     }
     return null;
   }
+
+  // ════════════════════════════ Phase 2 ════════════════════════════
+
+  async listRestaurants(): Promise<PlatformRestaurant[]> {
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const [r, t, sessions, members, orders, scans] = await Promise.all([
+      this.db.from("restaurants").select("id, name, slug, status, plan, owner_email, owner_pin_hash, allowed_modules, created_at").order("created_at"),
+      this.db.from("dining_tables").select("id, restaurant_id"),
+      this.db.from("table_sessions").select("table_id").is("closed_at", null),
+      this.db.from("loyalty_members").select("restaurant_id"),
+      this.db.from("orders").select("restaurant_id").gte("created_at", today.toISOString()),
+      this.db.from("table_scans").select("restaurant_id, source"),
+    ]);
+    [r, t, sessions, members, orders, scans].forEach((x) => fail(x.error));
+    const open = new Set((sessions.data as any[]).map((x) => x.table_id));
+    const count = (rows: any[], rid: string, extra: (x: any) => boolean = () => true) =>
+      rows.filter((x) => x.restaurant_id === rid && extra(x)).length;
+    return (r.data as any[]).map((x) => ({
+      id: x.id, name: x.name, slug: x.slug, status: x.status, plan: x.plan, ownerEmail: x.owner_email,
+      hasOwnerPin: !!x.owner_pin_hash, allowedModules: x.allowed_modules, createdAt: x.created_at,
+      stats: {
+        tables: count(t.data as any[], x.id),
+        activeTables: count(t.data as any[], x.id, (tb) => open.has(tb.id)),
+        loyaltyMembers: count(members.data as any[], x.id),
+        ordersToday: count(orders.data as any[], x.id),
+        scansNfc: count(scans.data as any[], x.id, (s) => s.source === "nfc"),
+        scansQr: count(scans.data as any[], x.id, (s) => s.source === "qr"),
+      },
+    }));
+  }
+
+  private mapAccount(x: any): RestaurantAccount {
+    return {
+      id: x.id, name: x.name, slug: x.slug, status: x.status, plan: x.plan, ownerEmail: x.owner_email,
+      ownerPinHash: x.owner_pin_hash, allowedModules: x.allowed_modules,
+    };
+  }
+
+  async getAccount(id: string) {
+    const { data, error } = await this.db.from("restaurants").select("*").eq("id", id).maybeSingle();
+    fail(error);
+    return data ? this.mapAccount(data) : null;
+  }
+
+  async findAccountBySlug(slug: string) {
+    const { data, error } = await this.db.from("restaurants").select("*").eq("slug", slug).maybeSingle();
+    fail(error);
+    return data ? this.mapAccount(data) : null;
+  }
+
+  async createRestaurant(input: NewRestaurant) {
+    const { data, error } = await this.db.from("restaurants").insert({
+      name: input.name, slug: input.slug, owner_email: input.ownerEmail ?? null, plan: input.plan,
+      allowed_modules: input.allowedModules, owner_pin_hash: input.ownerPin ? hashPin(input.ownerPin) : null,
+    }).select("id").single();
+    fail(error);
+    const id = (data as any).id as string;
+    const stations = [
+      ["tandoor", "Tandoor", "#ea580c"], ["curry", "Curry & Karahi", "#dc2626"],
+      ["grill", "BBQ Grill", "#b45309"], ["drinks", "Drinks & Desserts", "#0891b2"],
+    ].map(([code, name, color]) => ({ restaurant_id: id, code, name, color }));
+    fail((await this.db.from("kitchen_stations").insert(stations)).error);
+    if (input.tableCount > 0) {
+      const tables = Array.from({ length: input.tableCount }, (_, i) => ({
+        restaurant_id: id, number: i + 1, pos_x: i % 4, pos_y: Math.floor(i / 4),
+      }));
+      fail((await this.db.from("dining_tables").insert(tables)).error);
+    }
+    return { id };
+  }
+
+  async updateRestaurant(id: string, patch: RestaurantPatch) {
+    const row: Record<string, unknown> = {};
+    if (patch.name) row.name = patch.name;
+    if (patch.status) row.status = patch.status;
+    if (patch.plan) row.plan = patch.plan;
+    if (patch.ownerEmail !== undefined) row.owner_email = patch.ownerEmail ?? null;
+    if (patch.allowedModules) row.allowed_modules = patch.allowedModules;
+    if (patch.ownerPin) row.owner_pin_hash = hashPin(patch.ownerPin);
+    if (Object.keys(row).length) fail((await this.db.from("restaurants").update(row).eq("id", id)).error);
+  }
+
+  async restaurantOfTable(tableId: string) {
+    const { data } = await this.db.from("dining_tables").select("restaurant_id").eq("id", tableId).maybeSingle();
+    return (data as any)?.restaurant_id ?? null;
+  }
+
+  async getSettings(restaurantId: string): Promise<RestaurantSettings> {
+    const { data, error } = await this.db.from("restaurant_settings").select("*").eq("restaurant_id", restaurantId).maybeSingle();
+    fail(error);
+    if (!data) throw new DomainError("Unknown restaurant", 404);
+    return settingsFromRow(data);
+  }
+
+  async updateSettings(restaurantId: string, patch: SettingsPatch) {
+    const current = await this.getSettings(restaurantId);
+    const next: RestaurantSettings = { ...current, ...patch, features: { ...current.features, ...patch.features } };
+    const { error } = await this.db.from("restaurant_settings").update(settingsToRow(next)).eq("restaurant_id", restaurantId);
+    if (error?.code === "23514") throw new DomainError("Some settings are invalid. Check the geofence location and tier numbers.", 400);
+    fail(error);
+    // Keep the Phase 1 Wi-Fi columns in sync.
+    fail((await this.db.from("restaurants").update({ wifi_ssid: next.wifiSsid, wifi_password: next.wifiPassword }).eq("id", restaurantId)).error);
+    return next;
+  }
+
+  async saveCategory(restaurantId: string, input: CategoryInput) {
+    const row = { restaurant_id: restaurantId, name: input.name, name_ur: input.nameUr ?? null, ...(input.sortOrder !== undefined ? { sort_order: input.sortOrder } : {}) };
+    const q = input.id
+      ? this.db.from("menu_categories").update(row).eq("id", input.id).eq("restaurant_id", restaurantId).select("id").single()
+      : this.db.from("menu_categories").insert(row).select("id").single();
+    const { data, error } = await q;
+    fail(error);
+    return { id: (data as any).id };
+  }
+
+  async deleteCategory(restaurantId: string, id: string) {
+    const { error } = await this.db.from("menu_categories").delete().eq("id", id).eq("restaurant_id", restaurantId);
+    if (error?.code === "23503") throw new DomainError("Move or delete this category's dishes first", 409);
+    fail(error);
+  }
+
+  async saveMenuItem(restaurantId: string, input: MenuItemInput) {
+    const row = {
+      restaurant_id: restaurantId, category_id: input.categoryId, station_id: input.stationId, name: input.name,
+      name_ur: input.nameUr ?? null, description: input.description, image_url: input.imageUrl ?? null, price: input.price,
+      portion: input.portion ?? null, serves: input.serves, spice: input.spice, allergens: input.allergens,
+      dietary_tags: input.dietaryTags, prep_minutes: input.prepMinutes, is_available: input.isAvailable,
+    };
+    const q = input.id
+      ? this.db.from("menu_items").update(row).eq("id", input.id).eq("restaurant_id", restaurantId).select("id").single()
+      : this.db.from("menu_items").insert(row).select("id").single();
+    const { data, error } = await q;
+    fail(error);
+    return { id: (data as any).id };
+  }
+
+  async deleteMenuItem(restaurantId: string, id: string) {
+    const { error } = await this.db.from("menu_items").delete().eq("id", id).eq("restaurant_id", restaurantId);
+    if (error?.code === "23503") throw new DomainError("This dish is on past orders. Mark it unavailable instead.", 409);
+    fail(error);
+  }
+
+  async loyaltySignup(restaurantId: string, phone: string, name: string) {
+    const existing = await this.findMember(restaurantId, { phone });
+    if (existing) return existing;
+    const { data, error } = await this.db.from("loyalty_members").insert({ restaurant_id: restaurantId, phone, name }).select("*").single();
+    if (error?.code === "23505") return (await this.findMember(restaurantId, { phone }))!;
+    fail(error);
+    return mapMember(data);
+  }
+
+  async findMember(restaurantId: string, by: { phone?: string; code?: string; id?: string }) {
+    let q = this.db.from("loyalty_members").select("*").eq("restaurant_id", restaurantId);
+    if (by.id) q = q.eq("id", by.id);
+    else if (by.phone) q = q.eq("phone", by.phone);
+    else if (by.code) q = q.eq("card_code", by.code.toUpperCase());
+    else return null;
+    const { data, error } = await q.maybeSingle();
+    fail(error);
+    return data ? mapMember(data) : null;
+  }
+
+  async loyaltyVisit(memberId: string, source: LoyaltySource, tableId?: string | null, spend = 0) {
+    const { data, error } = await this.db.rpc("loyalty_add_visit", {
+      p_member_id: memberId, p_source: source, p_table_id: tableId ?? null, p_spend: spend,
+    });
+    fail(error);
+    return mapMember(data);
+  }
+
+  async loyaltyRedeem(memberId: string) {
+    const { data, error } = await this.db.rpc("loyalty_redeem", { p_member_id: memberId });
+    fail(error);
+    return mapMember(data);
+  }
+
+  async listMembers(restaurantId: string, limit = 100) {
+    const { data, error } = await this.db.from("loyalty_members").select("*").eq("restaurant_id", restaurantId)
+      .order("last_stamp_at", { ascending: false, nullsFirst: false }).limit(limit);
+    fail(error);
+    return (data as any[]).map(mapMember);
+  }
+
+  async ownerStats(restaurantId: string): Promise<OwnerStats> {
+    const since = new Date(Date.now() - 30 * 86_400_000).toISOString();
+    const head = { count: "exact" as const, head: true };
+    const [members, visits, redeemed, nfc, qr, fb] = await Promise.all([
+      this.db.from("loyalty_members").select("id", head).eq("restaurant_id", restaurantId),
+      this.db.from("loyalty_transactions").select("id", head).eq("restaurant_id", restaurantId).eq("kind", "visit").gte("created_at", since),
+      this.db.from("loyalty_transactions").select("id", head).eq("restaurant_id", restaurantId).eq("kind", "redeem"),
+      this.db.from("table_scans").select("id", head).eq("restaurant_id", restaurantId).eq("source", "nfc"),
+      this.db.from("table_scans").select("id", head).eq("restaurant_id", restaurantId).eq("source", "qr"),
+      this.db.from("anonymous_feedback").select("id", head).eq("restaurant_id", restaurantId),
+    ]);
+    [members, visits, redeemed, nfc, qr, fb].forEach((x) => fail(x.error));
+    return {
+      loyaltyMembers: members.count ?? 0, visitsLast30d: visits.count ?? 0, rewardsRedeemed: redeemed.count ?? 0,
+      scansNfc: nfc.count ?? 0, scansQr: qr.count ?? 0, feedbackCount: fb.count ?? 0,
+    };
+  }
+
+  async addFeedback(restaurantId: string, input: FeedbackInput) {
+    fail((await this.db.from("anonymous_feedback").insert({
+      restaurant_id: restaurantId, table_id: input.tableId, rating: input.rating, category: input.category, message: input.message,
+    })).error);
+  }
+
+  async listFeedback(restaurantId: string, limit = 50): Promise<Feedback[]> {
+    const { data, error } = await this.db.from("anonymous_feedback").select("*, dining_tables(number)")
+      .eq("restaurant_id", restaurantId).order("created_at", { ascending: false }).limit(limit);
+    fail(error);
+    return (data as any[]).map((f) => ({
+      id: f.id, tableNumber: f.dining_tables?.number ?? null, rating: f.rating, category: f.category,
+      message: f.message, createdAt: f.created_at,
+    }));
+  }
+
+  async recordScan(restaurantId: string, tableId: string, source: ScanSource) {
+    fail((await this.db.from("table_scans").insert({ restaurant_id: restaurantId, table_id: tableId, source })).error);
+  }
+}
+
+function mapMember(x: any): LoyaltyMember {
+  return {
+    id: x.id, restaurantId: x.restaurant_id, phone: x.phone, name: x.name, cardCode: x.card_code, stamps: x.stamps,
+    points: x.points, visits: x.visits, rewardsRedeemed: x.rewards_redeemed, lastStampAt: x.last_stamp_at, createdAt: x.created_at,
+  };
+}
+
+function settingsFromRow(r: any): RestaurantSettings {
+  return {
+    displayName: r.display_name, tagline: r.tagline, logoUrl: r.logo_url, brandColor: r.brand_color, accentColor: r.accent_color,
+    wifiSsid: r.wifi_ssid, wifiPassword: r.wifi_password, googleReviewUrl: r.google_review_url, instagramUrl: r.instagram_url,
+    youtubeUrl: r.youtube_url, facebookUrl: r.facebook_url, tiktokUrl: r.tiktok_url,
+    features: {
+      wifi: r.feature_wifi, loyalty: r.feature_loyalty, games: r.feature_games, callWaiter: r.feature_call_waiter,
+      feedback: r.feature_feedback, googleReview: r.feature_google_review, social: r.feature_social,
+      onlinePayments: r.feature_online_payments,
+    },
+    loyaltyMode: r.loyalty_mode, stampsRequired: r.stamps_required, stampReward: r.stamp_reward, pointsPer100: r.points_per_100,
+    pointsRewardAt: r.points_reward_at, pointsReward: r.points_reward, tierSilverVisits: r.tier_silver_visits,
+    tierGoldVisits: r.tier_gold_visits, tierSilverPerk: r.tier_silver_perk, tierGoldPerk: r.tier_gold_perk,
+    stampCooldownHours: r.stamp_cooldown_hours, geofenceEnabled: r.geofence_enabled, geofenceLat: r.geofence_lat,
+    geofenceLng: r.geofence_lng, geofenceRadiusM: r.geofence_radius_m, geofenceBypass: r.geofence_bypass,
+  };
+}
+
+function settingsToRow(s: RestaurantSettings) {
+  return {
+    display_name: s.displayName, tagline: s.tagline, logo_url: s.logoUrl, brand_color: s.brandColor, accent_color: s.accentColor,
+    wifi_ssid: s.wifiSsid, wifi_password: s.wifiPassword, google_review_url: s.googleReviewUrl, instagram_url: s.instagramUrl,
+    youtube_url: s.youtubeUrl, facebook_url: s.facebookUrl, tiktok_url: s.tiktokUrl,
+    feature_wifi: s.features.wifi, feature_loyalty: s.features.loyalty, feature_games: s.features.games,
+    feature_call_waiter: s.features.callWaiter, feature_feedback: s.features.feedback,
+    feature_google_review: s.features.googleReview, feature_social: s.features.social,
+    feature_online_payments: s.features.onlinePayments,
+    loyalty_mode: s.loyaltyMode, stamps_required: s.stampsRequired, stamp_reward: s.stampReward, points_per_100: s.pointsPer100,
+    points_reward_at: s.pointsRewardAt, points_reward: s.pointsReward, tier_silver_visits: s.tierSilverVisits,
+    tier_gold_visits: s.tierGoldVisits, tier_silver_perk: s.tierSilverPerk, tier_gold_perk: s.tierGoldPerk,
+    stamp_cooldown_hours: s.stampCooldownHours, geofence_enabled: s.geofenceEnabled, geofence_lat: s.geofenceLat,
+    geofence_lng: s.geofenceLng, geofence_radius_m: s.geofenceRadiusM, geofence_bypass: s.geofenceBypass,
+  };
 }

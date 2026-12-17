@@ -8,6 +8,7 @@ import { useLiveData } from "@/lib/realtime/use-live-data";
 import { api } from "@/components/ui/api";
 import { formatElapsed, minutesSince, useNow } from "@/components/ui/use-now";
 import { useNewIds, useStaffAlerts } from "@/components/staff/alerts";
+import { LoyaltySheet } from "@/components/staff/loyalty-sheet";
 import { StaffShell } from "@/components/staff/staff-shell";
 
 const STATUS_STYLE: Record<TableStatus, string> = {
@@ -34,6 +35,7 @@ export function FloorApp({ initial }: { initial: StaffView }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const alerts = useStaffAlerts();
+  const [loyaltyOpen, setLoyaltyOpen] = useState(false);
 
   const pending = view.orders.filter((o) => o.status === "awaiting_approval");
   const calls = [...view.calls].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
@@ -75,11 +77,15 @@ export function FloorApp({ initial }: { initial: StaffView }) {
       title="Floor map"
       live={live}
       actions={
-        !alerts.enabled && (
-          <button onClick={alerts.enable} className="rounded-full bg-accent px-3 py-1.5 font-semibold text-white">🔔 Enable alerts</button>
-        )
+        <>
+          <button onClick={() => setLoyaltyOpen(true)} className="rounded-full px-3 py-1.5 font-medium text-muted hover:bg-surface-2">⭐ Loyalty</button>
+          {!alerts.enabled && (
+            <button onClick={alerts.enable} className="rounded-full bg-accent px-3 py-1.5 font-semibold text-white">🔔 Enable alerts</button>
+          )}
+        </>
       }
     >
+      <LoyaltySheet open={loyaltyOpen} onClose={() => setLoyaltyOpen(false)} />
       {(error || actionError) && (
         <p role="alert" className="mx-4 mt-3 rounded-xl bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950 dark:text-red-200">
           {actionError ?? error}

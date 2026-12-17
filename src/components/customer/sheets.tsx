@@ -132,7 +132,7 @@ function DishDetails({ item, menu, onClose, onAdd }: DishSheetProps & { item: Me
 
 /* ------------------------------------------------------------------ Cart */
 
-export function CartSheet({ open, onClose, lines, menu, onQuantity, onPlace, placing, error }: {
+export function CartSheet({ open, onClose, lines, menu, onQuantity, onPlace, placing, error, blocked = false }: {
   open: boolean;
   onClose: () => void;
   lines: CartLine[];
@@ -141,6 +141,8 @@ export function CartSheet({ open, onClose, lines, menu, onQuantity, onPlace, pla
   onPlace: (notes: string) => void;
   placing: boolean;
   error: string | null;
+  /** Outside the geofence: cart stays visible, ordering is off. */
+  blocked?: boolean;
 }) {
   const [notes, setNotes] = useState("");
   const byId = new Map(menu.items.map((m) => [m.id, m]));
@@ -158,7 +160,7 @@ export function CartSheet({ open, onClose, lines, menu, onQuantity, onPlace, pla
           <div className="space-y-3">
             {error && <p role="alert" className="rounded-xl bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950 dark:text-red-200">{error}</p>}
             <button
-              disabled={placing || unavailable.length > 0 || tooLong}
+              disabled={placing || unavailable.length > 0 || tooLong || blocked}
               onClick={() => onPlace(notes)}
               className="w-full rounded-2xl bg-brand py-4 text-base font-semibold text-brand-ink transition active:scale-[0.99] disabled:opacity-50"
             >
@@ -229,13 +231,14 @@ function Row({ label, value, strong }: { label: string; value: string; strong?: 
 
 /* ------------------------------------------------------------------ Call waiter */
 
-export function WaiterSheet({ open, onClose, calls, onCall, sending, error }: {
+export function WaiterSheet({ open, onClose, calls, onCall, sending, error, blocked = false }: {
   open: boolean;
   onClose: () => void;
   calls: WaiterCall[];
   onCall: (type: WaiterCallType, note?: string) => void;
   sending: WaiterCallType | null;
   error: string | null;
+  blocked?: boolean;
 }) {
   const [note, setNote] = useState("");
   const openByType = new Map(calls.map((c) => [c.type, c]));
@@ -247,7 +250,7 @@ export function WaiterSheet({ open, onClose, calls, onCall, sending, error }: {
           return (
             <button
               key={t}
-              disabled={!!call || sending !== null}
+              disabled={!!call || sending !== null || blocked}
               onClick={() => onCall(t, note)}
               className={`flex flex-col items-center gap-1 rounded-2xl border p-4 text-center transition active:scale-[0.98] ${
                 call ? "border-emerald-400 bg-emerald-50 dark:border-emerald-700 dark:bg-emerald-950" : "border-line bg-surface hover:bg-surface-2"

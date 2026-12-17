@@ -73,6 +73,12 @@ insert into dining_tables (id, restaurant_id, number, seats, zone, pos_x, pos_y,
   ('eeeeeeee-0000-4000-8000-000000000011', 'aaaaaaaa-0000-4000-8000-000000000001', 11, 4, 'Terrace', 1, 3, 'round', 'demo-table-11'),
   ('eeeeeeee-0000-4000-8000-000000000012', 'aaaaaaaa-0000-4000-8000-000000000001', 12, 4, 'Terrace', 2, 3, 'round', 'demo-table-12');
 
+-- Phase 2: platform account and owner settings (demo owner PIN: 1234)
+
+update restaurants set status = 'active', plan = 'premium', owner_email = 'owner@mezbaan.pk', owner_pin_hash = 'scrypt$mezbaan-demo-salt$623c2f6d74f51508c83e980f460b9cee7315b276ff5a5969a62cb7c51db6d942', allowed_modules = array['ai','loyalty','games','nfc_qr']::text[] where id = 'aaaaaaaa-0000-4000-8000-000000000001';
+
+update restaurant_settings set display_name = 'Mezbaan', tagline = 'Mehmaan nawazi, served fresh', brand_color = '#9f1239', accent_color = '#d97706', google_review_url = 'https://g.page/r/mezbaan-demo/review', instagram_url = 'https://instagram.com/mezbaan.demo', youtube_url = 'https://youtube.com/@mezbaan.demo', feature_wifi = true, feature_loyalty = true, feature_games = true, feature_call_waiter = true, feature_feedback = true, feature_google_review = true, feature_social = true, feature_online_payments = false, loyalty_mode = 'stamps', stamps_required = 6, stamp_reward = 'Free Kulfi Falooda', stamp_cooldown_hours = 12, geofence_lat = 31.5204, geofence_lng = 74.3587, geofence_radius_m = 100 where restaurant_id = 'aaaaaaaa-0000-4000-8000-000000000001';
+
 -- Demo QR tokens are predictable. Before going live run:
 
 --   update dining_tables set qr_token = encode(gen_random_bytes(12), 'hex');

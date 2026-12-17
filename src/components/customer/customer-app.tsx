@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { cartTotals, formatMoney } from "@/lib/domain/pricing";
+import { OUTSIDE_MESSAGE } from "@/lib/domain/geo";
+import type { PublicHub } from "@/lib/domain/settings";
 import type { GuestView, Menu, MenuItem, WaiterCallType } from "@/lib/domain/types";
 import { useLiveData } from "@/lib/realtime/use-live-data";
 import { api } from "@/components/ui/api";
@@ -10,24 +12,34 @@ import { ThemeToggle } from "@/components/ui/theme-toggle";
 import { MenuBrowser } from "./menu-browser";
 import { OrderTracker } from "./order-tracker";
 import { CartSheet, DishSheet, WaiterSheet } from "./sheets";
+import { TableHub } from "./table-hub";
 import { useCart } from "./use-cart";
+import { useGeofence } from "./use-geofence";
 
-type Tab = "menu" | "orders";
+type Tab = "hub" | "menu" | "orders";
+type HubView = GuestView & { hub: PublicHub };
 
-export function CustomerApp({ menu, tableNumber, token, initialView }: {
+export function CustomerApp({ menu: initialMenu, tableNumber, token, initialView, source }: {
   menu: Menu;
   tableNumber: number;
   token: string;
-  initialView: GuestView;
+  initialView: HubView;
+  /** How the guest arrived: NFC tap or QR scan (?source=nfc|qr). */
+  source: "nfc" | "qr" | "link";
 }) {
   const cart = useCart(tableNumber);
-  const { data: view, live, setData } = useLiveData<GuestView>(`/api/table/${tableNumber}/state`, {
-    restaurantId: menu.restaurant.id,
+  const rid = initialMenu.restaurant.id;
+  const { data: view, live, setData } = useLiveData<HubView>(`/api/table/${tableNumber}/state`, {
+    restaurantId: rid,
     tableId: initialView.table.id,
     tableToken: token,
     initial: initialView,
+    kinds: ["order", "item", "call", "table", "settings"],
   });
-  const [tab, setTab] = useState<Tab>("menu");
+  // Owner menu edits show up live.
+  const { data: liveMenu } = useLiveData<Menu>(`/api/menu?restaurant=${rid}`, { restaurantId: rid, initial: initialMenu, kinds: ["menu"] });
+  const menu = liveMenu ?? initialMenu;
+  const [tab, setTab] = useState<Tab>("hub");
   const [dish, setDish] = useState<MenuItem | null>(null);
   const [cartOpen, setCartOpen] = useState(false);
   const [waiterOpen, setWaiterOpen] = useState(false);
@@ -46,8 +58,10 @@ export function CustomerApp({ menu, tableNumber, token, initialView }: {
 
   // Opening the menu "checks in" the table, so staff see it as Ordering.
   useEffect(() => {
-    api<GuestView>(`/api/table/${tableNumber}/checkin`, { method: "POST", token }).then(setData).catch(() => {});
-  }, [tableNumber, token, setData]);
+    api<GuestView>(`/api/table/${tableNumber}/checkin`, { method: "POST", token, body: { source } })
+      .then((v) => setData((prev) => (prev ? { ...prev, ...v } : prev)))
+      .catch(() => {});
+  }, [tableNumber, token, setData, source]);
 
   // Friendly nudges when staff act on this table.
   const prev = useRef(initialView);
@@ -65,6 +79,9 @@ export function CustomerApp({ menu, tableNumber, token, initialView }: {
   }, [view, flash]);
 
   const g = view ?? initialView;
+  const hub = g.hub;
+  const geo = useGeofence(hub.geofence);
+  const hasConfirmedOrder = g.orders.some((o) => o.status !== "cancelled" && o.status !== "awaiting_approval");
   const totals = cartTotals(cart.lines, menu.items, menu.restaurant.taxRate, menu.restaurant.serviceRate);
   const activeOrders = g.orders.filter((o) => !["served", "paid", "cancelled"].includes(o.status)).length;
 
@@ -74,9 +91,10 @@ export function CustomerApp({ menu, tableNumber, token, initialView }: {
     try {
       const res = await api<{ view: GuestView }>(`/api/table/${tableNumber}/orders`, {
         token,
+        location: geo.header,
         body: { lines: cart.lines, notes: notes.trim() || undefined },
       });
-      setData(res.view);
+      setData((prev) => (prev ? { ...prev, ...res.view } : prev));
       cart.clear();
       setCartOpen(false);
       setTab("orders");
@@ -94,9 +112,10 @@ export function CustomerApp({ menu, tableNumber, token, initialView }: {
     try {
       const res = await api<{ view: GuestView }>(`/api/table/${tableNumber}/calls`, {
         token,
+        location: geo.header,
         body: { type, note: note?.trim() || undefined },
       });
-      setData(res.view);
+      setData((prev) => (prev ? { ...prev, ...res.view } : prev));
       flash("Request sent to the staff ✓");
     } catch (e) {
       setCallError((e as Error).message);
@@ -106,10 +125,13 @@ export function CustomerApp({ menu, tableNumber, token, initialView }: {
   };
 
   return (
-    <div className="mx-auto min-h-dvh max-w-xl pb-40">
+    <div
+      className="mx-auto min-h-dvh max-w-xl pb-40"
+      style={{ "--brand": hub.brandColor, "--accent": hub.accentColor, "--brand-ink": "#ffffff" } as React.CSSProperties}
+    >
       <header className="sticky top-0 z-30 flex h-[60px] items-center justify-between gap-3 border-b border-line bg-bg/95 px-4 backdrop-blur">
         <div className="min-w-0">
-          <p className="text-lg font-black tracking-tight text-brand">Mezbaan<span className="font-urdu ml-1.5 text-sm font-normal text-muted" lang="ur">میزبان</span></p>
+          <p className="truncate text-lg font-black tracking-tight text-brand">{hub.name}<span className="ml-1.5 text-[10px] font-medium uppercase tracking-widest text-muted">by Mezbaan</span></p>
         </div>
         <div className="flex items-center gap-2">
           <span className="rounded-full bg-surface-2 px-3 py-1 text-sm font-semibold">Table {g.table.number}</span>
@@ -118,12 +140,23 @@ export function CustomerApp({ menu, tableNumber, token, initialView }: {
       </header>
 
       <main className="px-4">
-        {tab === "menu" ? (
+        {tab === "hub" ? (
+          <TableHub
+            hub={hub} tableNumber={tableNumber} token={token} geo={geo} location={geo.header}
+            hasConfirmedOrder={hasConfirmedOrder} activeOrders={activeOrders}
+            onMenu={() => setTab("menu")} onOrders={() => setTab("orders")} onWaiter={() => setWaiterOpen(true)} flash={flash}
+          />
+        ) : tab === "menu" ? (
           <>
             <section className="pt-4">
               <p className="text-sm text-muted">Khush aamdeed! Welcome to</p>
-              <h1 className="text-2xl font-black tracking-tight">Mezbaan, {g.table.zone}</h1>
+              <h1 className="text-2xl font-black tracking-tight">{hub.name}, {g.table.zone}</h1>
               <div className="mt-1"><LiveDot live={live} /></div>
+              {!geo.allowed && geo.status !== "checking" && (
+                <p role="status" className="mt-3 rounded-2xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100">
+                  📍 Menu is view-only. {OUTSIDE_MESSAGE}
+                </p>
+              )}
             </section>
             <MenuBrowser menu={menu} countOf={cart.countOf} onOpen={setDish} onBump={cart.bump} />
           </>
@@ -133,7 +166,7 @@ export function CustomerApp({ menu, tableNumber, token, initialView }: {
       </main>
 
       {/* Call waiter */}
-      <button
+      {hub.features.callWaiter && tab !== "hub" && <button
         onClick={() => setWaiterOpen(true)}
         className={`fixed right-4 z-30 flex items-center gap-2 rounded-full border border-line bg-surface px-4 py-3 font-semibold shadow-lg transition active:scale-95 ${
           cart.lines.length ? "bottom-[150px]" : "bottom-[84px]"
@@ -142,7 +175,7 @@ export function CustomerApp({ menu, tableNumber, token, initialView }: {
       >
         <span aria-hidden>🛎️</span>{" "}
         {g.calls.length === 0 ? "Call waiter" : g.calls.every((c) => c.status === "acknowledged") ? "Waiter on the way" : "Waiter called"}
-      </button>
+      </button>}
 
       {/* Cart bar */}
       {cart.lines.length > 0 && (
@@ -164,6 +197,7 @@ export function CustomerApp({ menu, tableNumber, token, initialView }: {
       {/* Bottom nav */}
       <nav className="fixed inset-x-0 bottom-0 z-30 mx-auto flex max-w-xl border-t border-line bg-surface/95 pb-[env(safe-area-inset-bottom)] backdrop-blur" aria-label="Sections">
         {([
+          ["hub", "🏠", "Home"],
           ["menu", "🍽️", "Menu"],
           ["orders", "🧾", "My orders"],
         ] as const).map(([id, icon, label]) => (
@@ -199,7 +233,8 @@ export function CustomerApp({ menu, tableNumber, token, initialView }: {
         onQuantity={cart.setQuantity}
         onPlace={placeOrder}
         placing={placing}
-        error={orderError}
+        error={orderError ?? (geo.allowed ? null : OUTSIDE_MESSAGE)}
+        blocked={!geo.allowed}
       />
       <WaiterSheet
         open={waiterOpen}
@@ -207,7 +242,8 @@ export function CustomerApp({ menu, tableNumber, token, initialView }: {
         calls={g.calls}
         onCall={callWaiter}
         sending={calling}
-        error={callError}
+        error={callError ?? (geo.allowed ? null : OUTSIDE_MESSAGE)}
+        blocked={!geo.allowed}
       />
 
       {toast && (

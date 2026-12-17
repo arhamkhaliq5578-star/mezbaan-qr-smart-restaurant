@@ -3,6 +3,7 @@
 import type {
   Allergen, DietaryTag, DiningTable, KitchenStation, MenuCategory, MenuItem, Restaurant, SpiceLevel,
 } from "@/lib/domain/types";
+import type { Module, RestaurantSettings } from "@/lib/domain/settings";
 
 /** Deterministic UUIDs so demo links and tests stay stable. */
 export const uid = (kind: string, n: number) =>
@@ -175,6 +176,7 @@ const tableRows: [number, string, number, number, number, DiningTable["shape"]][
 
 export const tables: DiningTable[] = tableRows.map(([number, zone, seats, x, y, shape]) => ({
   id: uid("e", number),
+  restaurantId: uid("a", 1),
   number,
   label: null,
   seats,
@@ -186,3 +188,51 @@ export const tables: DiningTable[] = tableRows.map(([number, zone, seats, x, y, 
   qrToken: `demo-table-${number}`,
   status: "available",
 }));
+
+// ── Phase 2 demo data ────────────────────────────────────────────────────
+
+/** Owner panel PIN for the demo restaurant. Change it from /super-admin before going live. */
+export const DEMO_OWNER_PIN = "1234";
+
+export const restaurantAccount = {
+  status: "active" as const,
+  plan: "premium" as const,
+  ownerEmail: "owner@mezbaan.pk",
+  allowedModules: ["ai", "loyalty", "games", "nfc_qr"] as Module[],
+};
+
+export const demoSettings: RestaurantSettings = {
+  displayName: "Mezbaan",
+  tagline: "Mehmaan nawazi, served fresh",
+  logoUrl: null,
+  brandColor: "#9f1239",
+  accentColor: "#d97706",
+  wifiSsid: restaurant.wifiSsid,
+  wifiPassword: restaurant.wifiPassword,
+  googleReviewUrl: "https://g.page/r/mezbaan-demo/review",
+  instagramUrl: "https://instagram.com/mezbaan.demo",
+  youtubeUrl: "https://youtube.com/@mezbaan.demo",
+  facebookUrl: null,
+  tiktokUrl: null,
+  features: {
+    wifi: true, loyalty: true, games: true, callWaiter: true, feedback: true,
+    googleReview: true, social: true, onlinePayments: false,
+  },
+  loyaltyMode: "stamps",
+  stampsRequired: 6,
+  stampReward: "Free Kulfi Falooda",
+  pointsPer100: 10,
+  pointsRewardAt: 500,
+  pointsReward: "Rs 500 off",
+  tierSilverVisits: 5,
+  tierGoldVisits: 15,
+  tierSilverPerk: "5% off every visit",
+  tierGoldPerk: "10% off + priority seating",
+  stampCooldownHours: 12,
+  // Lahore, Gulberg (demo). Geofence is off until the owner switches it on.
+  geofenceEnabled: false,
+  geofenceLat: 31.5204,
+  geofenceLng: 74.3587,
+  geofenceRadiusM: 100,
+  geofenceBypass: false,
+};
