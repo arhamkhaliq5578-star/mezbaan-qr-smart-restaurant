@@ -5,6 +5,9 @@ import type {
   Allergen, DietaryTag, SpiceLevel,
   CartLine, DiningTable, GuestView, ItemStatus, Menu, StaffView, WaiterCallStatus, WaiterCallType,
 } from "@/lib/domain/types";
+import type {
+  AnyGateway, Bill, Gateway, GatewayMode, Payment, PaymentAccountSummary, PaymentMethod, PaymentStatus,
+} from "@/lib/payments/types";
 
 /** Thrown for expected failures; API routes turn it into a JSON error with this HTTP status. */
 export class DomainError extends Error {
@@ -66,6 +69,46 @@ export interface Repo {
   addFeedback(restaurantId: string, input: FeedbackInput): Promise<void>;
   listFeedback(restaurantId: string, limit?: number): Promise<Feedback[]>;
   recordScan(restaurantId: string, tableId: string, source: ScanSource): Promise<void>;
+
+  // ── Phase 3: online payments ────────────────────────────────────────────
+  /** Approved, unpaid orders of the table's open sitting. */
+  getTableById(tableId: string): Promise<DiningTable | null>;
+  getBill(tableId: string): Promise<Bill>;
+  /** Locks the current bill into a pending payment (cancels an older unfinished attempt). */
+  startPayment(input: StartPaymentInput): Promise<Payment>;
+  getPayment(ref: string): Promise<Payment | null>;
+  /** Idempotent. 'paid' needs a matching amount; returns whether anything changed. */
+  settlePayment(ref: string, outcome: PaymentOutcome): Promise<{ payment: Payment; changed: boolean }>;
+  /** False if this exact event was already recorded (duplicate webhook). */
+  logPaymentEvent(event: PaymentEventInput): Promise<boolean>;
+  listPayments(restaurantId: string, limit?: number): Promise<Payment[]>;
+  /** Pending payments older than `olderThanMs`, across restaurants (for the re-check job). */
+  listStalePayments(olderThanMs: number, limit?: number): Promise<Payment[]>;
+  getPaymentAccount(restaurantId: string, gateway: Gateway): Promise<{ mode: GatewayMode; credentialsEnc: string } | null>;
+  savePaymentAccount(restaurantId: string, gateway: Gateway, mode: GatewayMode, credentialsEnc: string | null): Promise<void>;
+  listPaymentAccounts(restaurantId: string): Promise<(Omit<PaymentAccountSummary, "idHint"> & { credentialsEnc: string })[]>;
+}
+
+export interface StartPaymentInput {
+  tableId: string;
+  method: PaymentMethod;
+  gateway: AnyGateway;
+  mode: GatewayMode | "demo";
+  ref: string;
+}
+export interface PaymentOutcome {
+  status: Exclude<PaymentStatus, "pending"> | "pending";
+  gatewayTxnId?: string | null;
+  /** Amount the gateway says it collected (rupees). Null = not reported. */
+  amount?: number | null;
+  reason?: string | null;
+}
+export interface PaymentEventInput {
+  gateway: AnyGateway;
+  eventKey: string;
+  ref: string | null;
+  signatureOk: boolean;
+  payload: Record<string, unknown>;
 }
 
 export type SettingsPatch = Partial<Omit<RestaurantSettings, "features">> & { features?: Partial<Record<Feature, boolean>> };

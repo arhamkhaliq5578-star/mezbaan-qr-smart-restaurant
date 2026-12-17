@@ -113,6 +113,9 @@ export function FloorApp({ initial }: { initial: StaffView }) {
               const tCalls = calls.filter((c) => c.tableId === t.id);
               const tPending = pending.filter((o) => o.tableId === t.id).length;
               const tReady = ready.filter((o) => o.tableId === t.id).length;
+              const tBill = view.orders.filter((o) => o.tableId === t.id && o.status !== "cancelled");
+              const tPay = tBill.some((o) => o.paymentStatus === "pending") ? "pending"
+                : tBill.length > 0 && tBill.every((o) => o.paymentStatus === "paid") ? "paid" : null;
               return (
                 <button
                   key={t.id}
@@ -137,6 +140,7 @@ export function FloorApp({ initial }: { initial: StaffView }) {
                     ))}
                     {tPending > 0 && <span className="grid size-7 place-items-center rounded-full bg-sky-600 text-xs font-bold text-white shadow">{tPending}</span>}
                     {tReady > 0 && <span className="grid size-7 place-items-center rounded-full bg-emerald-600 text-sm shadow">🛎️</span>}
+                    {tPay && <span title={tPay === "paid" ? "Paid online" : "Paying online"} className={`grid h-7 place-items-center rounded-full px-2 text-[11px] font-bold text-white shadow ${tPay === "paid" ? "bg-emerald-700" : "bg-amber-500"}`}>{tPay === "paid" ? "💳 Paid" : "💳 …"}</span>}
                   </div>
                 </button>
               );
@@ -308,7 +312,11 @@ function TableDetail({ table, orders, now, busy, onClose, onServe, onClear }: {
             <div key={o.id} className="rounded-2xl border border-line p-3">
               <p className="flex justify-between text-sm font-semibold">
                 <span>#{o.orderNumber} · {ORDER_STATUS_LABEL[o.status]}</span>
-                <span className="tabular-nums">{formatMoney(o.total)}</span>
+                <span className="tabular-nums">
+                  {o.paymentStatus === "paid" && <span className="mr-1.5 rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] text-emerald-800 dark:bg-emerald-900 dark:text-emerald-100">Paid online</span>}
+                  {o.paymentStatus === "pending" && <span className="mr-1.5 rounded-full bg-amber-100 px-2 py-0.5 text-[11px] text-amber-800">Paying…</span>}
+                  {formatMoney(o.total)}
+                </span>
               </p>
               <ul className="mt-1 text-sm">
                 {o.items.map((i) => (
@@ -326,7 +334,12 @@ function TableDetail({ table, orders, now, busy, onClose, onServe, onClear }: {
           ))}
         </div>
       )}
-      <p className="mt-3 text-right text-sm">Bill so far: <strong className="tabular-nums">{formatMoney(bill)}</strong></p>
+      <p className="mt-3 text-right text-sm">
+        Bill so far: <strong className="tabular-nums">{formatMoney(bill)}</strong>
+        {orders.some((o) => o.paymentStatus === "paid") && (
+          <> · Still to collect: <strong className="tabular-nums">{formatMoney(orders.filter((o) => o.status !== "cancelled" && o.paymentStatus !== "paid").reduce((s, o) => s + o.total, 0))}</strong></>
+        )}
+      </p>
     </section>
   );
 }

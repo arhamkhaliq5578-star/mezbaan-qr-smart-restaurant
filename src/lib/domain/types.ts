@@ -139,6 +139,8 @@ export interface Order {
   etaAt: string | null;
   approvedAt: string | null;
   createdAt: string;
+  /** Phase 3: online/counter payment state of this order. */
+  paymentStatus: "unpaid" | "pending" | "paid";
   items: OrderItem[];
 }
 

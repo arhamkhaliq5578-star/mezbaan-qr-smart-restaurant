@@ -12,7 +12,7 @@ import type { GeoStatus } from "./use-geofence";
 type Panel = "wifi" | "rewards" | "games" | "feedback" | null;
 
 /** Home screen of the table: only the cards the owner switched on (and the platform allows). */
-export function TableHub({ hub, tableNumber, token, geo, location, hasConfirmedOrder, activeOrders, onMenu, onOrders, onWaiter, flash }: {
+export function TableHub({ hub, tableNumber, token, geo, location, hasConfirmedOrder, activeOrders, onMenu, onOrders, onWaiter, flash, due = 0, onPay }: {
   hub: PublicHub;
   tableNumber: number;
   token: string;
@@ -24,6 +24,9 @@ export function TableHub({ hub, tableNumber, token, geo, location, hasConfirmedO
   onOrders: () => void;
   onWaiter: () => void;
   flash: (msg: string) => void;
+  /** Phase 3: unpaid amount of approved orders (0 hides the card). */
+  due?: number;
+  onPay?: () => void;
 }) {
   const [panel, setPanel] = useState<Panel>(null);
   const f = hub.features;
@@ -55,6 +58,7 @@ export function TableHub({ hub, tableNumber, token, geo, location, hasConfirmedO
       <div className="grid grid-cols-2 gap-3">
         <Card icon="🍽️" title="Menu & order" sub={activeOrders ? `${activeOrders} order${activeOrders > 1 ? "s" : ""} in progress` : "Browse and order"} onClick={onMenu} wide />
         {activeOrders > 0 && <Card icon="🧾" title="Live tracker" sub="See your food's progress" onClick={onOrders} />}
+        {due > 0 && onPay && <Card icon="💳" title="Pay bill" sub={`Rs ${due.toLocaleString("en-PK")} due`} onClick={onPay} />}
         {f.loyalty && hub.loyalty && <Card icon="⭐" title="Rewards card" sub="Stamps & perks" onClick={() => setPanel("rewards")} />}
         {f.wifi && hub.wifi && <Card icon="📶" title="Wi-Fi" sub={hub.wifi.ssid} onClick={() => setPanel("wifi")} />}
         {f.callWaiter && <Card icon="🛎️" title="Call waiter" sub={geo.allowed ? "Water, bill, help" : "Inside only"} onClick={onWaiter} />}

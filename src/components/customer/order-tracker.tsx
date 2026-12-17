@@ -98,7 +98,10 @@ export function OrderTracker({ orders, serverTime, onBrowse }: { orders: Order[]
             </ul>
             <p className="mt-3 flex justify-between border-t border-line pt-3 text-sm">
               <span className="text-muted">Order total (incl. GST)</span>
-              <span className="font-semibold tabular-nums">{formatMoney(o.total)}</span>
+              <span className="font-semibold tabular-nums">
+                {o.paymentStatus === "paid" && <span className="mr-2 rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] text-emerald-800 dark:bg-emerald-900 dark:text-emerald-100">Paid ✓</span>}
+                {formatMoney(o.total)}
+              </span>
             </p>
           </article>
         );

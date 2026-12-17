@@ -12,12 +12,13 @@ import { api } from "@/components/ui/api";
 import { DishArt } from "@/components/ui/dish-art";
 import { Sheet } from "@/components/ui/sheet";
 import { ThemeToggle } from "@/components/ui/theme-toggle";
+import { PaymentsPanel } from "./payments-panel";
 import { useRouter } from "next/navigation";
 
-type Tab = "features" | "branding" | "loyalty" | "location" | "menu" | "insights";
+type Tab = "features" | "branding" | "loyalty" | "location" | "payments" | "menu" | "insights";
 const TABS: [Tab, string][] = [
   ["features", "Features"], ["branding", "Branding & Wi-Fi"], ["loyalty", "Loyalty"],
-  ["location", "Location"], ["menu", "Menu"], ["insights", "Insights"],
+  ["location", "Location"], ["payments", "Payments"], ["menu", "Menu"], ["insights", "Insights"],
 ];
 interface Overview {
   account: { id: string; name: string; slug: string; plan: string; allowedModules: Module[] };
@@ -224,12 +225,14 @@ export function OwnerApp({ initialSettings, restaurantName }: { initialSettings:
           </Section>
         )}
 
+        {tab === "payments" && <PaymentsPanel s={s} set={set} say={say} />}
+
         {tab === "menu" && (overview ? <MenuEditor menu={overview.menu} onChanged={loadOverview} say={say} /> : <p className="text-muted">Loading menu…</p>)}
 
         {tab === "insights" && (overview ? <Insights o={overview} /> : <p className="text-muted">Loading…</p>)}
       </main>
 
-      {["features", "branding", "loyalty", "location"].includes(tab) && (
+      {["features", "branding", "loyalty", "location", "payments"].includes(tab) && (
         <div className="fixed inset-x-0 bottom-0 z-40 border-t border-line bg-surface/95 p-3 backdrop-blur">
           <div className="mx-auto flex max-w-5xl items-center gap-3">
             <p className="flex-1 text-sm text-muted">{dirty ? "You have unsaved changes" : "All changes saved"}</p>

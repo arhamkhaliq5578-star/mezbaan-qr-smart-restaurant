@@ -46,6 +46,33 @@ computer's IP instead of localhost) to watch orders move live.
   counts show in Insights and in the platform panel.
 - Modules a restaurant's plan doesn't allow (set in `/super-admin`) stay off in its owner panel.
 
+## Online payments (Phase 3)
+
+Guests pay the whole bill from the table with **JazzCash** (wallet), **Easypaisa** (wallet) or a
+**debit/credit card** (through JazzCash or Easypaisa, owner's choice), or tap **Pay at counter**.
+Each restaurant connects its **own** merchant account in `/admin/settings` → Payments; Mezbaan never
+holds the money and stores no merchant KYC.
+
+- **Bill** = staff-approved orders that aren't paid yet. Starting a payment locks those orders
+  (`orders.payment_status = pending`) so two phones can't pay twice; a newer attempt cancels the old one.
+- **Paid only after verification.** JazzCash results must carry a valid `pp_SecureHash` (HMAC-SHA256 with
+  the restaurant's Integrity Salt). Easypaisa redirects aren't signed, so every result is confirmed with
+  Easypaisa's inquiry API. The amount must match the bill. `settle_payment` (Postgres) is idempotent.
+- **Webhooks** (paste these into each gateway portal; the owner panel shows the exact URLs):
+  `/api/payments/jazzcash/return`, `/api/payments/jazzcash/ipn`, `/api/payments/easypaisa/return`,
+  `/api/payments/easypaisa/ipn`.
+- **Re-check job:** call `/api/payments/recheck` every 5 minutes with `Authorization: Bearer $CRON_SECRET`
+  (Cloudflare Cron Trigger or any cron service). It asks the gateway about stuck payments and expires
+  abandoned ones after 30 minutes.
+- **Demo mode** (no Supabase): without gateway keys a built-in test page (`/pay/demo`) stands in for the
+  gateway so the full flow can be tried. It is refused on real deployments.
+- Code: `src/lib/payments/` (adapters in `gateways/`, one file per gateway behind `GatewayAdapter`),
+  migration `0005_online_payments.sql`.
+
+Before going live with real money, run one sandbox payment per gateway: field names and response codes
+follow the public JazzCash v1.1 and Easypay hosted-checkout specs, and each merchant's integration guide
+can differ slightly.
+
 ## Connect Supabase
 
 1. Create a project at [supabase.com](https://supabase.com).
@@ -54,7 +81,8 @@ computer's IP instead of localhost) to watch orders move live.
 3. Before going live, replace the predictable demo QR tokens:
    `update dining_tables set qr_token = encode(gen_random_bytes(12), 'hex');`
 4. Copy `.env.example` to `.env.local` and fill in the URL, anon key, service role key,
-   `STAFF_PIN`, `STAFF_SESSION_SECRET`, `SUPER_ADMIN_PASSWORD` and `SESSION_SECRET`.
+   `STAFF_PIN`, `STAFF_SESSION_SECRET`, `SUPER_ADMIN_PASSWORD`, `SESSION_SECRET`, and for payments
+   `PAYMENTS_ENCRYPTION_KEY`, `APP_BASE_URL` and `CRON_SECRET`.
    Upgrading an existing Phase 1 database: just run `0004_platform_loyalty_geofence.sql`, then
    `seed.sql` again (it only upserts demo rows). Change the demo owner PIN from `/super-admin`.
 5. In **Realtime settings**, allow public channels (the app only broadcasts "table X changed"
@@ -116,6 +144,7 @@ tests/                                 database tests (in-memory Postgres) and d
 
 1. ✅ Ordering loop
    ✅ Platform admin, owner no-code panel, phone + QR loyalty, table hub, geofence
+   ✅ Online payments: JazzCash, Easypaisa, cards, Pay at counter
 2. Ask Mezbaan AI concierge (text and voice; English, Urdu, Roman Urdu) and smart ETA
 3. Checkout: split bill, tips, Cash, Card, Apple Pay, Google Pay, Raast; email receipts and reviews
 4. Instant recovery for 1–2 star reviews

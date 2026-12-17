@@ -12,6 +12,7 @@ import { ThemeToggle } from "@/components/ui/theme-toggle";
 import { MenuBrowser } from "./menu-browser";
 import { OrderTracker } from "./order-tracker";
 import { CartSheet, DishSheet, WaiterSheet } from "./sheets";
+import { PaySheet } from "./pay-sheet";
 import { TableHub } from "./table-hub";
 import { useCart } from "./use-cart";
 import { useGeofence } from "./use-geofence";
@@ -19,13 +20,15 @@ import { useGeofence } from "./use-geofence";
 type Tab = "hub" | "menu" | "orders";
 type HubView = GuestView & { hub: PublicHub };
 
-export function CustomerApp({ menu: initialMenu, tableNumber, token, initialView, source }: {
+export function CustomerApp({ menu: initialMenu, tableNumber, token, initialView, source, payRef = null }: {
   menu: Menu;
   tableNumber: number;
   token: string;
   initialView: HubView;
   /** How the guest arrived: NFC tap or QR scan (?source=nfc|qr). */
   source: "nfc" | "qr" | "link";
+  /** Set when the guest comes back from a payment gateway (?pay=ref). */
+  payRef?: string | null;
 }) {
   const cart = useCart(tableNumber);
   const rid = initialMenu.restaurant.id;
@@ -34,7 +37,7 @@ export function CustomerApp({ menu: initialMenu, tableNumber, token, initialView
     tableId: initialView.table.id,
     tableToken: token,
     initial: initialView,
-    kinds: ["order", "item", "call", "table", "settings"],
+    kinds: ["order", "item", "call", "table", "settings", "payment"],
   });
   // Owner menu edits show up live.
   const { data: liveMenu } = useLiveData<Menu>(`/api/menu?restaurant=${rid}`, { restaurantId: rid, initial: initialMenu, kinds: ["menu"] });
@@ -43,6 +46,8 @@ export function CustomerApp({ menu: initialMenu, tableNumber, token, initialView
   const [dish, setDish] = useState<MenuItem | null>(null);
   const [cartOpen, setCartOpen] = useState(false);
   const [waiterOpen, setWaiterOpen] = useState(false);
+  const [payOpen, setPayOpen] = useState(!!payRef);
+  const [returnedRef, setReturnedRef] = useState(payRef);
   const [placing, setPlacing] = useState(false);
   const [orderError, setOrderError] = useState<string | null>(null);
   const [calling, setCalling] = useState<WaiterCallType | null>(null);
@@ -84,6 +89,19 @@ export function CustomerApp({ menu: initialMenu, tableNumber, token, initialView
   const hasConfirmedOrder = g.orders.some((o) => o.status !== "cancelled" && o.status !== "awaiting_approval");
   const totals = cartTotals(cart.lines, menu.items, menu.restaurant.taxRate, menu.restaurant.serviceRate);
   const activeOrders = g.orders.filter((o) => !["served", "paid", "cancelled"].includes(o.status)).length;
+  // Phase 3: approved orders not yet paid.
+  const dueOrders = g.orders.filter((o) => o.paymentStatus === "unpaid" && o.status !== "awaiting_approval" && o.status !== "cancelled");
+  const due = Math.round(dueOrders.reduce((n, o) => n + o.total, 0) * 100) / 100;
+  const canPay = hub.payments.online.length > 0 || hub.payments.counter;
+  const closePay = useCallback(() => {
+    setPayOpen(false);
+    if (returnedRef) {
+      setReturnedRef(null);
+      const u = new URL(window.location.href);
+      u.searchParams.delete("pay");
+      window.history.replaceState(null, "", u);
+    }
+  }, [returnedRef]);
 
   const placeOrder = async (notes: string) => {
     setPlacing(true);
@@ -145,6 +163,7 @@ export function CustomerApp({ menu: initialMenu, tableNumber, token, initialView
             hub={hub} tableNumber={tableNumber} token={token} geo={geo} location={geo.header}
             hasConfirmedOrder={hasConfirmedOrder} activeOrders={activeOrders}
             onMenu={() => setTab("menu")} onOrders={() => setTab("orders")} onWaiter={() => setWaiterOpen(true)} flash={flash}
+            due={canPay ? due : 0} onPay={() => setPayOpen(true)}
           />
         ) : tab === "menu" ? (
           <>
@@ -161,7 +180,15 @@ export function CustomerApp({ menu: initialMenu, tableNumber, token, initialView
             <MenuBrowser menu={menu} countOf={cart.countOf} onOpen={setDish} onBump={cart.bump} />
           </>
         ) : (
-          <OrderTracker orders={g.orders} serverTime={g.serverTime} onBrowse={() => setTab("menu")} />
+          <>
+            <OrderTracker orders={g.orders} serverTime={g.serverTime} onBrowse={() => setTab("menu")} />
+            {canPay && due > 0 && (
+              <button onClick={() => setPayOpen(true)}
+                className="mt-4 flex w-full items-center justify-between rounded-2xl bg-ink px-5 py-4 font-semibold text-bg shadow-lg">
+                <span>💳 Pay bill</span><span className="tabular-nums">{formatMoney(due)}</span>
+              </button>
+            )}
+          </>
         )}
       </main>
 
@@ -244,6 +271,18 @@ export function CustomerApp({ menu: initialMenu, tableNumber, token, initialView
         sending={calling}
         error={callError ?? (geo.allowed ? null : OUTSIDE_MESSAGE)}
         blocked={!geo.allowed}
+      />
+
+      <PaySheet
+        open={payOpen}
+        onClose={closePay}
+        tableNumber={tableNumber}
+        token={token}
+        location={geo.header}
+        blocked={!geo.allowed}
+        returnedRef={returnedRef}
+        refreshKey={g}
+        onCounter={() => flash("The staff will bring your bill ✓")}
       />
 
       {toast && (

@@ -216,7 +216,7 @@ export const demoSettings: RestaurantSettings = {
   tiktokUrl: null,
   features: {
     wifi: true, loyalty: true, games: true, callWaiter: true, feedback: true,
-    googleReview: true, social: true, onlinePayments: false,
+    googleReview: true, social: true, onlinePayments: true,
   },
   loyaltyMode: "stamps",
   stampsRequired: 6,
@@ -235,4 +235,7 @@ export const demoSettings: RestaurantSettings = {
   geofenceLng: 74.3587,
   geofenceRadiusM: 100,
   geofenceBypass: false,
+  payAtCounter: true,
+  paymentMethods: ["jazzcash_wallet", "easypaisa_wallet", "card"],
+  cardGateway: "jazzcash",
 };

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { normalizePhone } from "@/lib/domain/loyalty";
 import { MODULES, PLANS } from "@/lib/domain/settings";
+import { GATEWAYS, PAYMENT_METHODS } from "@/lib/payments/types";
 import { ALLERGENS, DIETARY_TAGS, ITEM_STATUSES, SPICE_LEVELS, WAITER_CALL_TYPES } from "@/lib/domain/types";
 
 export const uuid = z.uuid();
@@ -94,6 +95,9 @@ export const settingsPatchSchema = z.object({
   geofenceLng: z.number().min(-180).max(180).nullable(),
   geofenceRadiusM: z.number().int().min(20, "Minimum radius is 20 m").max(1000, "Maximum radius is 1000 m"),
   geofenceBypass: z.boolean(),
+  payAtCounter: z.boolean(),
+  paymentMethods: z.array(z.enum(PAYMENT_METHODS)).max(PAYMENT_METHODS.length),
+  cardGateway: z.enum(GATEWAYS),
 }).partial();
 
 export const categorySchema = z.object({
@@ -140,3 +144,24 @@ export const restaurantPatchSchema = z.object({
 }).partial();
 export const ownerLoginSchema = z.object({ slug, pin });
 export const superLoginSchema = z.object({ password: z.string().min(1).max(200) });
+
+// ── Phase 3: payments ──────────────────────────────────────────────────────
+export const startPaymentSchema = z.object({ method: z.enum(PAYMENT_METHODS) });
+const cred = (label: string, max = 200) => z.string().trim().min(1, `Enter the ${label}`).max(max);
+export const paymentAccountSchema = z.discriminatedUnion("gateway", [
+  z.object({
+    gateway: z.literal("jazzcash"),
+    mode: z.enum(["sandbox", "live"]),
+    credentials: z.object({
+      merchantId: cred("Merchant ID", 40), password: cred("password", 100), integritySalt: cred("Integrity Salt", 100),
+    }).partial(),
+  }),
+  z.object({
+    gateway: z.literal("easypaisa"),
+    mode: z.enum(["sandbox", "live"]),
+    credentials: z.object({
+      storeId: cred("Store ID", 40), hashKey: cred("Hash Key", 100), username: cred("API username", 100),
+      password: cred("API password", 100), accountNum: cred("merchant account number", 40),
+    }).partial(),
+  }),
+]);

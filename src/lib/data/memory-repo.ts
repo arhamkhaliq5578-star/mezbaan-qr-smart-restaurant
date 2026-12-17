@@ -16,6 +16,9 @@ import {
   type Repo, type RestaurantAccount, type RestaurantPatch, type ScanSource, type SettingsPatch,
 } from "./repo";
 import * as seed from "./seed";
+import { billableOrders, computeBill } from "@/lib/payments/bill";
+import type { Gateway, GatewayMode, Payment } from "@/lib/payments/types";
+import type { PaymentEventInput, PaymentOutcome, StartPaymentInput } from "./repo";
 
 /**
  * Demo-mode store. Follows the same rules as the Postgres functions in
@@ -45,6 +48,10 @@ export class MemoryRepo implements Repo {
   private loyaltyTx: { memberId: string; kind: "visit" | "redeem"; at: string }[] = [];
   private feedback: (Feedback & { restaurantId: string })[] = [];
   private scans: { restaurantId: string; source: ScanSource; at: string }[] = [];
+  // Phase 3 state
+  private payments: Payment[] = [];
+  private paymentEvents = new Set<string>();
+  private paymentAccounts: { restaurantId: string; gateway: Gateway; mode: GatewayMode; credentialsEnc: string; updatedAt: string }[] = [];
 
   constructor(private now: () => Date = () => new Date()) {}
 
@@ -159,6 +166,7 @@ export class MemoryRepo implements Repo {
       etaAt: null,
       approvedAt: null,
       createdAt: this.iso(),
+      paymentStatus: "unpaid",
       items: items.map(({ m, l }): OrderItem => ({
         id: randomUUID(),
         orderId,
@@ -512,5 +520,115 @@ export class MemoryRepo implements Repo {
 
   async recordScan(restaurantId: string, _tableId: string, source: ScanSource) {
     this.scans.push({ restaurantId, source, at: this.iso() });
+  }
+
+  // ── Phase 3: online payments (same rules as start_payment / settle_payment in 0005) ──
+
+  private sessionOrders(sessionId: string) {
+    return this.orders.filter((o) => o.sessionId === sessionId);
+  }
+
+  async getTableById(tableId: string) {
+    const t = this.tables.find((x) => x.id === tableId);
+    return t ? { ...t } : null;
+  }
+
+  async getBill(tableId: string) {
+    this.table(tableId);
+    const s = this.openSessionOf(tableId);
+    if (!s) return computeBill(null, [], null);
+    const pending = this.payments.find((p) => p.sessionId === s.id && p.status === "pending") ?? null;
+    return structuredClone(computeBill(s.id, this.sessionOrders(s.id), pending));
+  }
+
+  async startPayment(input: StartPaymentInput) {
+    const t = this.table(input.tableId);
+    const s = this.openSessionOf(input.tableId);
+    if (!s) throw new DomainError("This table has no open bill", 404);
+    for (const p of this.payments.filter((x) => x.sessionId === s.id && x.status === "pending")) {
+      for (const o of this.sessionOrders(s.id)) if (p.orderIds.includes(o.id) && o.paymentStatus === "pending") o.paymentStatus = "unpaid";
+      p.status = "cancelled";
+      p.failureReason = "Replaced by a newer attempt";
+    }
+    const due = billableOrders(this.sessionOrders(s.id)).sort((a, b) => a.orderNumber - b.orderNumber);
+    const amount = Math.round(due.reduce((n, o) => n + o.total, 0) * 100) / 100;
+    if (amount <= 0) throw new DomainError("Nothing to pay yet. Orders can be paid once staff approve them.", 409);
+    if (this.payments.some((p) => p.ref === input.ref)) throw new DomainError("That already exists", 409);
+    for (const o of due) o.paymentStatus = "pending";
+    const p: Payment = {
+      id: randomUUID(), ref: input.ref, restaurantId: t.restaurantId, sessionId: s.id, tableId: t.id, method: input.method,
+      gateway: input.gateway, mode: input.mode, status: "pending", amount, orderIds: due.map((o) => o.id),
+      gatewayTxnId: null, failureReason: null, createdAt: this.iso(), paidAt: null,
+    };
+    this.payments.push(p);
+    return structuredClone(p);
+  }
+
+  async getPayment(ref: string) {
+    const p = this.payments.find((x) => x.ref === ref);
+    return p ? structuredClone(p) : null;
+  }
+
+  async settlePayment(ref: string, outcome: PaymentOutcome) {
+    const p = this.payments.find((x) => x.ref === ref);
+    if (!p) throw new DomainError("Unknown payment", 404);
+    const orders = this.orders.filter((o) => p.orderIds.includes(o.id));
+    const release = () => { for (const o of orders) if (o.paymentStatus === "pending") o.paymentStatus = "unpaid"; };
+    let changed = false;
+    if (p.status !== "paid" && outcome.status !== "pending") {
+      if (outcome.status === "paid") {
+        if (outcome.amount != null && Math.round(outcome.amount * 100) !== Math.round(p.amount * 100)) {
+          p.status = "failed";
+          p.failureReason = `Amount mismatch: gateway ${outcome.amount}, bill ${p.amount}. Check before refunding.`;
+          release();
+        } else {
+          p.failureReason = orders.some((o) => o.paymentStatus === "paid")
+            ? "Some orders were already paid by another payment. Refund the difference." : null;
+          p.status = "paid";
+          p.paidAt = this.iso();
+          for (const o of orders) o.paymentStatus = "paid";
+        }
+        p.gatewayTxnId = outcome.gatewayTxnId ?? p.gatewayTxnId;
+        changed = true;
+      } else if (p.status === "pending") {
+        p.status = outcome.status;
+        p.failureReason = outcome.reason?.slice(0, 300) ?? null;
+        p.gatewayTxnId = outcome.gatewayTxnId ?? p.gatewayTxnId;
+        release();
+        changed = true;
+      }
+    }
+    return { payment: structuredClone(p), changed };
+  }
+
+  async logPaymentEvent(e: PaymentEventInput) {
+    const key = `${e.gateway}:${e.eventKey}`;
+    if (this.paymentEvents.has(key)) return false;
+    this.paymentEvents.add(key);
+    return true;
+  }
+
+  async listPayments(restaurantId: string, limit = 50) {
+    return structuredClone(this.payments.filter((p) => p.restaurantId === restaurantId).slice(-limit).reverse());
+  }
+
+  async listStalePayments(olderThanMs: number, limit = 50) {
+    const cutoff = this.now().getTime() - olderThanMs;
+    return structuredClone(this.payments.filter((p) => p.status === "pending" && Date.parse(p.createdAt) <= cutoff).slice(0, limit));
+  }
+
+  async getPaymentAccount(restaurantId: string, gateway: Gateway) {
+    const a = this.paymentAccounts.find((x) => x.restaurantId === restaurantId && x.gateway === gateway);
+    return a ? { mode: a.mode, credentialsEnc: a.credentialsEnc } : null;
+  }
+
+  async savePaymentAccount(restaurantId: string, gateway: Gateway, mode: GatewayMode, credentialsEnc: string | null) {
+    this.paymentAccounts = this.paymentAccounts.filter((x) => !(x.restaurantId === restaurantId && x.gateway === gateway));
+    if (credentialsEnc) this.paymentAccounts.push({ restaurantId, gateway, mode, credentialsEnc, updatedAt: this.iso() });
+  }
+
+  async listPaymentAccounts(restaurantId: string) {
+    return this.paymentAccounts.filter((x) => x.restaurantId === restaurantId)
+      .map(({ gateway, mode, credentialsEnc, updatedAt }) => ({ gateway, mode, credentialsEnc, updatedAt }));
   }
 }

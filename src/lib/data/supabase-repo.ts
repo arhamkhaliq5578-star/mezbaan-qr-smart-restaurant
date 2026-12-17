@@ -10,6 +10,9 @@ import {
   DomainError, type CategoryInput, type FeedbackInput, type LoyaltySource, type MenuItemInput, type NewRestaurant,
   type Repo, type RestaurantAccount, type RestaurantPatch, type ScanSource, type SettingsPatch,
 } from "./repo";
+import type { PaymentEventInput, PaymentOutcome, StartPaymentInput } from "./repo";
+import { computeBill } from "@/lib/payments/bill";
+import type { Gateway, GatewayMode, Payment } from "@/lib/payments/types";
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- rows come from PostgREST */
 
@@ -49,6 +52,7 @@ function mapOrder(r: any): Order {
     etaAt: r.eta_at,
     approvedAt: r.approved_at,
     createdAt: r.created_at,
+    paymentStatus: r.payment_status ?? "unpaid",
     items: (r.order_items ?? [])
       .sort((a: any, b: any) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id))
       .map((i: any) => ({
@@ -462,6 +466,102 @@ export class SupabaseRepo implements Repo {
   async recordScan(restaurantId: string, tableId: string, source: ScanSource) {
     fail((await this.db.from("table_scans").insert({ restaurant_id: restaurantId, table_id: tableId, source })).error);
   }
+  // ── Phase 3: online payments (workflow lives in 0005_online_payments.sql) ──
+
+  async getTableById(tableId: string) {
+    const { data, error } = await this.db.from("dining_tables").select("*").eq("id", tableId).maybeSingle();
+    fail(error);
+    return data ? mapTable(data) : null;
+  }
+
+  async getBill(tableId: string) {
+    const view = await this.getGuestView(tableId);
+    if (!view.sessionId) return computeBill(null, [], null);
+    const { data, error } = await this.db.from("payments").select("*")
+      .eq("session_id", view.sessionId).eq("status", "pending").order("created_at", { ascending: false }).limit(1);
+    fail(error);
+    return computeBill(view.sessionId, view.orders, data?.[0] ? mapPayment(data[0]) : null);
+  }
+
+  async startPayment(input: StartPaymentInput) {
+    const { data, error } = await this.db.rpc("start_payment", {
+      p_table_id: input.tableId, p_method: input.method, p_gateway: input.gateway, p_mode: input.mode, p_ref: input.ref,
+    });
+    fail(error);
+    return mapPayment(data);
+  }
+
+  async getPayment(ref: string) {
+    const { data, error } = await this.db.from("payments").select("*").eq("merchant_ref", ref).maybeSingle();
+    fail(error);
+    return data ? mapPayment(data) : null;
+  }
+
+  async settlePayment(ref: string, outcome: PaymentOutcome) {
+    const { data, error } = await this.db.rpc("settle_payment", {
+      p_ref: ref, p_status: outcome.status, p_gateway_txn: outcome.gatewayTxnId ?? null,
+      p_amount: outcome.amount ?? null, p_reason: outcome.reason ?? null,
+    });
+    fail(error);
+    const payment = await this.getPayment(ref);
+    if (!payment) throw new DomainError("Unknown payment", 404);
+    return { payment, changed: Boolean((data as any)?.changed) };
+  }
+
+  async logPaymentEvent(e: PaymentEventInput) {
+    const { error } = await this.db.from("payment_events").insert({
+      gateway: e.gateway, event_key: e.eventKey.slice(0, 200), merchant_ref: e.ref, signature_ok: e.signatureOk, payload: e.payload,
+    });
+    if (error?.code === "23505") return false;
+    fail(error);
+    return true;
+  }
+
+  async listPayments(restaurantId: string, limit = 50) {
+    const { data, error } = await this.db.from("payments").select("*").eq("restaurant_id", restaurantId)
+      .order("created_at", { ascending: false }).limit(limit);
+    fail(error);
+    return (data as any[]).map(mapPayment);
+  }
+
+  async listStalePayments(olderThanMs: number, limit = 50) {
+    const { data, error } = await this.db.from("payments").select("*").eq("status", "pending").not("merchant_ref", "is", null)
+      .lte("created_at", new Date(Date.now() - olderThanMs).toISOString()).order("created_at").limit(limit);
+    fail(error);
+    return (data as any[]).map(mapPayment);
+  }
+
+  async getPaymentAccount(restaurantId: string, gateway: Gateway) {
+    const { data, error } = await this.db.from("restaurant_payment_accounts").select("mode, credentials_enc")
+      .eq("restaurant_id", restaurantId).eq("gateway", gateway).maybeSingle();
+    fail(error);
+    return data ? { mode: data.mode as GatewayMode, credentialsEnc: data.credentials_enc as string } : null;
+  }
+
+  async savePaymentAccount(restaurantId: string, gateway: Gateway, mode: GatewayMode, credentialsEnc: string | null) {
+    if (!credentialsEnc) {
+      fail((await this.db.from("restaurant_payment_accounts").delete().eq("restaurant_id", restaurantId).eq("gateway", gateway)).error);
+      return;
+    }
+    fail((await this.db.from("restaurant_payment_accounts").upsert({
+      restaurant_id: restaurantId, gateway, mode, credentials_enc: credentialsEnc, updated_at: new Date().toISOString(),
+    })).error);
+  }
+
+  async listPaymentAccounts(restaurantId: string) {
+    const { data, error } = await this.db.from("restaurant_payment_accounts").select("*").eq("restaurant_id", restaurantId);
+    fail(error);
+    return (data as any[]).map((r) => ({ gateway: r.gateway as Gateway, mode: r.mode as GatewayMode, credentialsEnc: r.credentials_enc, updatedAt: r.updated_at }));
+  }
+}
+
+function mapPayment(r: any): Payment {
+  return {
+    id: r.id, ref: r.merchant_ref ?? r.id, restaurantId: r.restaurant_id, sessionId: r.session_id, tableId: r.table_id,
+    method: r.method, gateway: r.provider ?? "demo", mode: r.gateway_mode ?? "demo", status: r.status === "captured" ? "paid" : r.status,
+    amount: num(r.amount), orderIds: r.order_ids ?? [], gatewayTxnId: r.provider_ref, failureReason: r.failure_reason,
+    createdAt: r.created_at, paidAt: r.captured_at,
+  };
 }
 
 function mapMember(x: any): LoyaltyMember {
@@ -486,6 +586,7 @@ function settingsFromRow(r: any): RestaurantSettings {
     tierGoldVisits: r.tier_gold_visits, tierSilverPerk: r.tier_silver_perk, tierGoldPerk: r.tier_gold_perk,
     stampCooldownHours: r.stamp_cooldown_hours, geofenceEnabled: r.geofence_enabled, geofenceLat: r.geofence_lat,
     geofenceLng: r.geofence_lng, geofenceRadiusM: r.geofence_radius_m, geofenceBypass: r.geofence_bypass,
+    payAtCounter: r.pay_at_counter ?? true, paymentMethods: r.payment_methods ?? [], cardGateway: r.card_gateway ?? "jazzcash",
   };
 }
 
@@ -503,5 +604,6 @@ function settingsToRow(s: RestaurantSettings) {
     tier_gold_visits: s.tierGoldVisits, tier_silver_perk: s.tierSilverPerk, tier_gold_perk: s.tierGoldPerk,
     stamp_cooldown_hours: s.stampCooldownHours, geofence_enabled: s.geofenceEnabled, geofence_lat: s.geofenceLat,
     geofence_lng: s.geofenceLng, geofence_radius_m: s.geofenceRadiusM, geofence_bypass: s.geofenceBypass,
+    pay_at_counter: s.payAtCounter, payment_methods: s.paymentMethods, card_gateway: s.cardGateway,
   };
 }
